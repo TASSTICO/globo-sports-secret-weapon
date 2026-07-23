@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+import ast
+
+os.environ.setdefault("DISCORD_TOKEN", "offline-test-token")
+
+import discord
+from discord.ext import commands
+
+from bot import EXTENSIONS
+from database import Database
+
+
+BASELINE_COMMANDS = {
+    "admin audit", "admin health", "admin modules", "availability report", "availability set",
+    "checkin post", "checkin refresh", "checkin report", "commissioner backup", "commissioner dashboard",
+    "draft pick", "draft start", "draft status", "event close", "event create", "event info", "event list",
+    "event open", "event timing", "match approve", "match generate-round-robin", "match report",
+    "match schedule", "match standings", "permissions configure", "permissions matrix", "permissions status",
+    "permissions test-member", "player eligibility", "player lookup", "player register-card", "player search",
+    "playercard link", "playercard lookup", "playercard publish", "registration post", "registration report",
+    "schedule add-match", "schedule clear", "schedule delete-match", "schedule history", "schedule import",
+    "schedule lock", "schedule move", "schedule publish", "schedule top25-preset", "schedule validate",
+    "schedule view", "settings set-channel", "settings set-role", "settings show", "setup diagnose-roles",
+    "setup map-role", "setup role-report", "setup scan-roles", "stats calculate-placement",
+    "stats leaderboard", "stats placement", "stats set", "team add-five", "team add-names", "team captain",
+    "team create", "team create-six", "team delete", "team link-five", "team list", "team lock",
+    "team publish", "team remove", "team rename", "top25 accept", "top25 challenge", "top25 complete",
+    "trophy award", "trophy showcase", "vision assign-owner", "vision configure", "vision queue",
+    "vision scan-history", "vision status",
+}
+
+REQUIRED_NEW_COMMANDS = {
+    "event-wizard start", "event-wizard timing", "event-wizard review", "event-wizard commit",
+    "replacement join", "replacement list", "replacement offer", "replacement accept",
+    "live post", "live start", "live score", "live submit-scoreboard", "live review-scoreboard",
+    "career profile", "career record-match", "team my-team", "team create-headquarters",
+    "admin preflight", "team add", "team validate", "team sync-headquarters",
+    "bracket generate", "bracket report", "bracket view",
+}
+
+
+class TestBot(commands.Bot):
+    def __init__(self, database_path: str):
+        super().__init__(command_prefix="!", intents=discord.Intents.none())
+        self.db = Database(database_path)
+
+
+class RegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self.temp.name) / "legacy.db")
+
+    async def asyncTearDown(self):
+        self.temp.cleanup()
+
+    async def test_migrations_preserve_legacy_rows_and_are_idempotent(self):
+        connection = sqlite3.connect(self.db_path)
+        connection.execute("CREATE TABLE guild_settings(guild_id INTEGER,setting_key TEXT,setting_value TEXT,PRIMARY KEY(guild_id,setting_key))")
+        connection.execute("INSERT INTO guild_settings VALUES(1,'staff_role_id','123')")
+        connection.commit(); connection.close()
+        db = Database(self.db_path)
+        await db.connect(); await db.create_tables(); await db.create_tables()
+        row = await db.fetchone("SELECT setting_value FROM guild_settings WHERE guild_id=1 AND setting_key='staff_role_id'")
+        self.assertEqual(row["setting_value"], "123")
+        versions = await db.fetchall("SELECT version FROM schema_migrations")
+        self.assertEqual([row["version"] for row in versions], [1, 2, 3])
+        self.assertEqual((await db.fetchone("PRAGMA integrity_check"))[0], "ok")
+        self.assertEqual(len(list((Path(self.temp.name) / "backups").glob("*.db"))), 1)
+        await db.close()
+
+    async def test_online_backup_is_restorable(self):
+        db = Database(self.db_path)
+        await db.connect(); await db.create_tables()
+        await db.set_setting(7, "example", "preserved")
+        backup = await db.backup(reason="test")
+        restored = sqlite3.connect(backup)
+        value = restored.execute("SELECT setting_value FROM guild_settings WHERE guild_id=7 AND setting_key='example'").fetchone()[0]
+        restored.close()
+        self.assertEqual(value, "preserved")
+        await db.close()
+
+    async def test_every_cog_loads_and_commands_register(self):
+        bot = TestBot(self.db_path)
+        await bot.db.connect(); await bot.db.create_tables()
+
+        async def ready_immediately():
+            return None
+        bot.wait_until_ready = ready_immediately
+        for extension in EXTENSIONS:
+            await bot.load_extension(extension)
+        names = {command.qualified_name for command in bot.tree.walk_commands()
+                 if not isinstance(command, discord.app_commands.Group)}
+        self.assertTrue(BASELINE_COMMANDS <= names, sorted(BASELINE_COMMANDS - names))
+        self.assertTrue(REQUIRED_NEW_COMMANDS <= names, sorted(REQUIRED_NEW_COMMANDS - names))
+        self.assertEqual(len(names), len(set(names)))
+        for extension in reversed(EXTENSIONS):
+            await bot.unload_extension(extension)
+        await bot.db.close(); await bot.close()
+
+    async def test_every_python_file_compiles_and_source_has_no_tokens(self):
+        root = Path(__file__).parents[1]
+        files = [path for path in root.rglob("*.py") if ".deps" not in path.parts and ".venv" not in path.parts]
+        self.assertGreaterEqual(len(files), 27)
+        forbidden = ("Bot " + "Token", "discord.com/api/" + "webhooks/")
+        for path in files:
+            source = path.read_text(encoding="utf-8-sig")
+            ast.parse(source, filename=str(path))
+            for marker in forbidden:
+                self.assertNotIn(marker, source, str(path))
+
+
+if __name__ == "__main__":
+    unittest.main()

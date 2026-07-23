@@ -1,0 +1,13 @@
+.env
+*.db
+*.db-shm
+*.db-wal
+backups/
+before-*/
+.venv/
+.deps/
+v*-recovery/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+logs/

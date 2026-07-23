@@ -1,0 +1,40 @@
+GLOBO SPORTS SECRET WEAPON 4.0
+CENTRAL COMMAND ACCESS
+
+1. Copy your existing .env and globo_sports.db into this folder.
+2. Start:
+   python bot.py
+3. Refresh Discord with Ctrl + R.
+4. Configure roles:
+   /permissions configure
+
+Recommended:
+player_role: your verified/player role
+captain_role: your captain role
+staff_role: your staff role
+commissioner_role: your owner/director role
+
+5. Verify:
+   /permissions status
+   /permissions matrix
+
+Discord channel permissions must also allow the Player role:
+Edit Channel > Permissions > Use Application Commands = Enabled
+
+PLAYER-FACING COMMANDS
+/player lookup
+/player search
+/player eligibility
+/playercard lookup
+/availability set
+/team my-team
+/schedule view
+/match schedule
+/match standings
+/match report (only for players participating in that match)
+/stats leaderboard
+/stats placement
+/top25 challenge
+/top25 accept
+/trophy showcase
+check-in buttons

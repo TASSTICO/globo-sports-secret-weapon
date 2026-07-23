@@ -1,0 +1,54 @@
+{
+  "product": "Globo Sports Secret Weapon 4.0",
+  "access_levels": [
+    "PUBLIC",
+    "PLAYER",
+    "ROSTERED",
+    "CAPTAIN",
+    "STAFF",
+    "COMMISSIONER",
+    "OWNER"
+  ],
+  "player_commands": [
+    "/player lookup",
+    "/player search",
+    "/player eligibility",
+    "/playercard lookup",
+    "/availability set",
+    "/team my-team",
+    "/schedule view",
+    "/match schedule",
+    "/match standings",
+    "/match report (own match only)",
+    "/stats leaderboard",
+    "/stats placement",
+    "/top25 challenge",
+    "/top25 accept",
+    "/trophy showcase",
+    "check-in buttons"
+  ],
+  "captain_commands": [
+    "/draft pick (only when it is that captain's turn)"
+  ],
+  "staff_commands": [
+    "/match approve",
+    "/stats set",
+    "/player register-card",
+    "/playercard link",
+    "/vision *",
+    "team roster administration"
+  ],
+  "commissioner_commands": [
+    "/event create",
+    "/event timing",
+    "/schedule import",
+    "/schedule move",
+    "/schedule publish",
+    "/schedule lock",
+    "/commissioner dashboard",
+    "/commissioner backup"
+  ],
+  "owner_commands": [
+    "/permissions configure"
+  ]
+}

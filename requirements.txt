@@ -1,0 +1,6 @@
+discord.py==2.7.1
+python-dotenv==1.2.2
+aiosqlite==0.22.1
+tzdata==2026.3
+openai>=2.0.0,<3
+Pillow>=11.0.0,<13
