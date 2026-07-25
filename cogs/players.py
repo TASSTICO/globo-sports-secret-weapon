@@ -6,6 +6,7 @@ from discord.ext import commands
 
 from checks import require_staff
 from database import utc_now
+from visuals import rank_badge
 
 
 class PlayerCog(commands.Cog):
@@ -44,17 +45,58 @@ class PlayerCog(commands.Cog):
             if role.is_default():
                 continue
 
-            if role.id in by_id:
+            # Prefer the member's live Discord role name. This prevents stale
+            # scan data or visually similar reaction emojis from causing a
+            # correctly named role to be rejected or placed in the wrong
+            # category. Saved role IDs remain a fallback for legacy roles.
+            live_category = category_for(role.name)
+            if live_category:
+                category = live_category
+                name = role.name
+            elif role.id in by_id:
                 category, name = by_id[role.id]
             else:
-                # Live fallback: interpret the role name directly.
-                category = category_for(role.name)
+                category = None
                 name = role.name
 
             if category:
                 result.setdefault(category, []).append(name)
 
         return result
+
+    async def registered_position(self, member: discord.Member) -> str | None:
+        """Return the member's single canonical competition position."""
+        from cogs.setup import split_role_name, normalize
+
+        roles = await self.role_summary(member)
+        values = roles.get("position", [])
+        if len(values) != 1:
+            return None
+        raw = split_role_name(values[0])[1] or values[0]
+        aliases = {
+            "gk": "Goalkeeper",
+            "goalkeeper": "Goalkeeper",
+            "keeper": "Goalkeeper",
+            "defender": "Defender",
+            "defence": "Defender",
+            "defense": "Defender",
+            "midfielder": "Midfielder",
+            "midfield": "Midfielder",
+            "attacker": "Attacker",
+            "attack": "Attacker",
+        }
+        return aliases.get(normalize(raw))
+
+    @staticmethod
+    def position_label(position: str | None) -> str:
+        """Return the consistent emoji label used in player-facing messages."""
+        labels = {
+            "Goalkeeper": "🧤 Goalkeeper",
+            "Defender": "🛡️ Defender",
+            "Midfielder": "🧠 Midfielder",
+            "Attacker": "⚔️ Attacker",
+        }
+        return labels.get(position or "", "⚠️ Position not selected")
 
     @player.command(name="register-card", description="Link a player's Rematch name and player-card post.")
     async def register_card(
@@ -121,7 +163,11 @@ class PlayerCog(commands.Cog):
         embed.add_field(name="🔥 Playstyle", value=", ".join(roles["playstyle"]) or "Not set", inline=True)
         embed.add_field(name="🧠 Ego", value=", ".join(roles["ego"]) or "Not set", inline=True)
         embed.add_field(name="⭐ Primary Strength", value=", ".join(roles["primary_strength"]) or "Not set", inline=True)
-        embed.add_field(name="🏆 Current Rank", value=f"#{rank['rank_number']}" if rank else "Unranked", inline=True)
+        embed.add_field(
+            name="🏆 Current Rank",
+            value=rank_badge(rank["rank_number"] if rank else None),
+            inline=True,
+        )
         embed.add_field(name="📊 Career", value=(
             f"Events **{career['events']}** | Wins **{career['wins']}** | MVPs **{career['mvps']}**\n"
             f"⚽ {career['goals']} | 🎯 {career['assists']} | 🛡️ {career['interceptions']} | 🧤 {career['saves']}\n"
@@ -130,7 +176,9 @@ class PlayerCog(commands.Cog):
         embed.add_field(name="🏅 Trophies", value="\n".join(f"• {row['trophy_name']}" for row in trophies) or "None yet", inline=False)
         if profile and profile["player_card_url"]:
             embed.add_field(name="Player Card", value=f"[Open Player Card]({profile['player_card_url']})", inline=False)
-        await interaction.response.send_message(embed=embed)
+        # Player lookups are public for quick reference, but automatically
+        # disappear to keep active chat channels uncluttered.
+        await interaction.response.send_message(embed=embed, delete_after=120)
 
     @player.command(name="search", description="Search players by Discord or Rematch name.")
     async def search(self, interaction: discord.Interaction, query: str):

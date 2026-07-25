@@ -3,12 +3,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
 from database import utc_now
+from visuals import rank_badge
 
 
 TEAM_BLOCKS = (
@@ -262,6 +264,52 @@ class CheckinCog(commands.Cog):
 
         return True, "Check-in is open."
 
+    async def substitute_checkin_is_open(
+        self,
+        tournament_id: int,
+        user_id: int,
+    ) -> bool:
+        """Allow a placed replacement to check in until event kickoff."""
+        replacement = await self.bot.db.fetchone(
+            """SELECT 1
+               FROM roster_members r
+               WHERE r.tournament_id=?
+                 AND r.user_id=?
+                 AND (
+                     EXISTS(
+                         SELECT 1 FROM roster_openings o
+                         WHERE o.tournament_id=r.tournament_id
+                           AND o.claimed_by=r.user_id
+                           AND o.status='claimed'
+                     )
+                     OR EXISTS(
+                         SELECT 1 FROM replacement_queue q
+                         WHERE q.tournament_id=r.tournament_id
+                           AND q.user_id=r.user_id
+                           AND q.status='placed'
+                     )
+                 )
+               LIMIT 1""",
+            (tournament_id, user_id),
+        )
+        if not replacement:
+            return False
+        timing = await self.bot.db.fetchone(
+            """SELECT start_at,timezone FROM event_settings
+               WHERE tournament_id=?""",
+            (tournament_id,),
+        )
+        if not timing or not timing["start_at"]:
+            return False
+        kickoff = parse_event_time(
+            timing["start_at"],
+            timing["timezone"] or "America/New_York",
+        )
+        return bool(
+            kickoff
+            and datetime.now(timezone.utc) < kickoff.astimezone(timezone.utc)
+        )
+
     async def record(
         self,
         interaction: discord.Interaction,
@@ -292,7 +340,15 @@ class CheckinCog(commands.Cog):
             status == "cannot_attend"
             and reason.startswith("Check-in has not opened yet.")
         )
-        if not is_open and not early_withdrawal:
+        late_substitute = (
+            status == "checked_in"
+            and reason == "Check-in is closed."
+            and await self.substitute_checkin_is_open(
+                tournament_id,
+                interaction.user.id,
+            )
+        )
+        if not is_open and not early_withdrawal and not late_substitute:
             await interaction.followup.send(
                 f"❌ {reason}",
                 ephemeral=True,
@@ -323,6 +379,10 @@ class CheckinCog(commands.Cog):
                 utc_now(),
             ),
         )
+        if status == "cannot_attend":
+            replacement_cog = self.bot.get_cog("ReplacementCog")
+            if replacement_cog:
+                await replacement_cog.offer_backout_spot(interaction, tournament_id)
 
         role_id = await self.bot.db.get_setting(
             interaction.guild_id,
@@ -440,7 +500,7 @@ class CheckinCog(commands.Cog):
             (tournament_id, interaction.user.id),
         )
         roster = await self.bot.db.fetchone(
-            """SELECT r.position,r.is_sub,t.id team_id,t.name team_name,t.emoji team_emoji
+            """SELECT r.id,r.position,r.is_sub,t.id team_id,t.name team_name,t.emoji team_emoji
                FROM roster_members r JOIN teams t ON t.id=r.team_id
                WHERE r.tournament_id=? AND r.user_id=? LIMIT 1""",
             (tournament_id, interaction.user.id),
@@ -484,9 +544,19 @@ class CheckinCog(commands.Cog):
         embed.add_field(name="Event", value=f"ID `{tournament_id}` • {tournament['mode']} • {tournament['status'].upper()}")
         if roster:
             role = "Substitute" if roster["is_sub"] else "Starter"
+            registered_position = (
+                await player_cog.registered_position(interaction.user)
+                if player_cog else None
+            )
+            position = player_cog.position_label(registered_position)
+            if registered_position and roster["position"] != registered_position:
+                await self.bot.db.execute(
+                    "UPDATE roster_members SET position=? WHERE id=?",
+                    (registered_position, roster["id"]),
+                )
             embed.add_field(
                 name="Team Assignment",
-                value=f"{roster['team_emoji']} **{roster['team_name']}**\n{role} • {roster['position']}",
+                value=f"{roster['team_emoji']} **{roster['team_name']}**\n{role} • {position}",
             )
         else:
             embed.add_field(name="Team Assignment", value="Not currently rostered")
@@ -516,11 +586,19 @@ class CheckinCog(commands.Cog):
             ),
             inline=False,
         )
-        embed.add_field(name="📍 Position", value=", ".join(roles["position"]) or (roster["position"] if roster else "Not set"))
+        embed.add_field(
+            name="📍 Position",
+            value=player_cog.position_label(
+                await player_cog.registered_position(interaction.user)
+            ) if player_cog else "⚠️ Position not selected",
+        )
         embed.add_field(name="🔥 Playstyle", value=", ".join(roles["playstyle"]) or "Not set")
         embed.add_field(name="🧠 Ego", value=", ".join(roles["ego"]) or "Not set")
         embed.add_field(name="⭐ Primary Strength", value=", ".join(roles["primary_strength"]) or "Not set")
-        embed.add_field(name="🏆 Current Rank", value=f"#{rank['rank_number']}" if rank else "Unranked")
+        embed.add_field(
+            name="🏆 Current Rank",
+            value=rank_badge(rank["rank_number"] if rank else None),
+        )
         if profile and profile["player_card_url"]:
             embed.set_image(url=profile["player_card_url"])
         embed.set_footer(text="Private status • Only you can see this popup • Globo Sports")
@@ -628,6 +706,11 @@ class CheckinCog(commands.Cog):
             for user_id in official_user_ids
             if check_status.get(user_id) == "cannot_attend"
         )
+        released_count = sum(
+            1
+            for user_id in official_user_ids
+            if check_status.get(user_id) == "no_response_released"
+        )
 
         is_open, _ = await self.checkin_is_open(
             tournament_id
@@ -662,7 +745,9 @@ class CheckinCog(commands.Cog):
                 "✅ **Check In** — I will be there.\n"
                 "❌ **Cannot Attend** — I cannot attend.\n\n"
                 "Only players on an official tournament roster "
-                "can check in."
+                "can check in.\n"
+                "🔄 Replacement players may check in after the deadline "
+                "until tournament kickoff."
             ),
             color=discord.Color.gold(),
         )
@@ -682,6 +767,11 @@ class CheckinCog(commands.Cog):
         embed.add_field(
             name="Cannot Attend",
             value=f"**{unavailable_count}**",
+            inline=True,
+        )
+        embed.add_field(
+            name="Spot Released",
+            value=f"**{released_count}**",
             inline=True,
         )
 
@@ -731,8 +821,6 @@ class CheckinCog(commands.Cog):
                 [],
             ).append(row)
 
-        team_lines = []
-
         for index, team in enumerate(teams):
             team_roster = roster_by_team.get(
                 team["id"],
@@ -759,21 +847,51 @@ class CheckinCog(commands.Cog):
                 )
             )
 
-            team_lines.append(
-                (
-                    f"{emoji} **{team['name']}**: "
-                    f"**{team_checked}/{len(team_roster)}**"
+            player_lines = []
+            for player in team_roster:
+                player_status = (
+                    check_status.get(player["user_id"])
+                    if player["user_id"] is not None
+                    else None
                 )
+                status_emoji = {
+                    "checked_in": "✅",
+                    "cannot_attend": "❌",
+                    "no_response_released": "⚠️",
+                }.get(player_status, "⏳")
+                player_lines.append(
+                    f"{status_emoji} {player['display_name']}"
+                )
+
+            embed.add_field(
+                name=(
+                    f"{emoji} {team['name']} "
+                    f"— {team_checked}/{len(team_roster)}"
+                ),
+                value=(
+                    "\n".join(player_lines)[:1024]
+                    or "No players assigned."
+                ),
+                inline=True,
             )
 
-        embed.add_field(
-            name="Team Check-Ins",
-            value=(
-                "\n".join(team_lines)[:1024]
-                or "No teams have been created."
-            ),
-            inline=False,
-        )
+        if teams:
+            embed.add_field(
+                name="Status Key",
+                value=(
+                    "✅ Checked In\n"
+                    "❌ Cannot Attend\n"
+                    "⚠️ No Response — Spot Released\n"
+                    "⏳ No Response"
+                ),
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="Team Check-Ins",
+                value="No teams have been created.",
+                inline=False,
+            )
 
         embed.set_footer(
             text=(
@@ -827,6 +945,132 @@ class CheckinCog(commands.Cog):
             )
         except discord.HTTPException:
             return
+
+    async def notify_competitors(
+        self,
+        guild: discord.Guild,
+        tournament_id: int,
+        *,
+        force: bool = False,
+        actor_id: int = 0,
+    ) -> tuple[int, int, int, str]:
+        """Privately deliver the saved check-in panel to every competitor."""
+        action = "checkin_dm_notified"
+        already_sent = await self.bot.db.fetchone(
+            """SELECT 1 FROM automation_state
+               WHERE tournament_id=? AND action=?""",
+            (tournament_id, action),
+        )
+        if already_sent and not force:
+            return 0, 0, 0, "already_sent"
+
+        panel = await self.bot.db.fetchone(
+            """SELECT channel_id,message_id FROM panels
+               WHERE tournament_id=? AND panel_type='checkin'""",
+            (tournament_id,),
+        )
+        tournament = await self.bot.db.fetchone(
+            "SELECT name FROM tournaments WHERE id=?",
+            (tournament_id,),
+        )
+        if not panel or not tournament:
+            return 0, 0, 0, "panel_missing"
+
+        timing = await self.bot.db.fetchone(
+            """SELECT checkin_close_at,timezone FROM event_settings
+               WHERE tournament_id=?""",
+            (tournament_id,),
+        )
+        rows = await self.bot.db.fetchall(
+            """SELECT user_id FROM roster_members r
+               WHERE r.tournament_id=? AND r.user_id IS NOT NULL
+               UNION
+               SELECT user_id FROM registrations
+               WHERE tournament_id=? AND status='registered'""",
+            (tournament_id, tournament_id),
+        )
+        all_user_ids = {row["user_id"] for row in rows if row["user_id"]}
+        responded_rows = await self.bot.db.fetchall(
+            """SELECT user_id FROM checkins
+               WHERE tournament_id=?
+                 AND status IN (
+                     'checked_in','cannot_attend','no_response_released'
+                 )""",
+            (tournament_id,),
+        )
+        responded_ids = {
+            row["user_id"] for row in responded_rows if row["user_id"]
+        }
+        user_ids = sorted(all_user_ids - responded_ids)
+        skipped = len(all_user_ids & responded_ids)
+        panel_url = (
+            f"https://discord.com/channels/{guild.id}/"
+            f"{panel['channel_id']}/{panel['message_id']}"
+        )
+        close_value = "See the check-in panel for the deadline."
+        if timing and timing["checkin_close_at"]:
+            close_value = discord_timestamp(
+                timing["checkin_close_at"],
+                timing["timezone"] or "America/New_York",
+                "F",
+            )
+
+        delivered = 0
+        failed = 0
+        for user_id in user_ids:
+            member = guild.get_member(user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(user_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    failed += 1
+                    continue
+            embed = discord.Embed(
+                title="✅ Tournament Check-In Is Open",
+                description=(
+                    f"**{tournament['name']}** is ready for your response.\n\n"
+                    "Choose **Check In** if you will attend, or "
+                    "**Cannot Attend** if you need to release your roster spot."
+                ),
+                color=discord.Color.green(),
+            )
+            embed.add_field(
+                name="⏰ Check-In Closes",
+                value=close_value,
+                inline=False,
+            )
+            embed.add_field(
+                name="📋 Your Check-In Panel",
+                value=f"[Open the official check-in panel]({panel_url})",
+                inline=False,
+            )
+            embed.set_footer(
+                text="Globo Sports • This private reminder was sent to competitors"
+            )
+            try:
+                await member.send(embed=embed)
+                delivered += 1
+            except (discord.Forbidden, discord.HTTPException):
+                failed += 1
+            await asyncio.sleep(0.15)
+
+        await self.bot.db.execute(
+            """INSERT OR REPLACE INTO automation_state(
+                   tournament_id,action,executed_at
+               ) VALUES(?,?,?)""",
+            (tournament_id, action, utc_now()),
+        )
+        await self.bot.db.audit(
+            guild.id,
+            actor_id,
+            "checkin.notify_competitors",
+            (
+                f"event={tournament_id}; delivered={delivered}; "
+                f"failed={failed}; skipped_responded={skipped}; "
+                f"pending_total={len(user_ids)}"
+            ),
+        )
+        return delivered, failed, skipped, "sent"
 
     @checkin.command(
         name="post",
@@ -947,6 +1191,85 @@ class CheckinCog(commands.Cog):
 
         await interaction.followup.send(
             "✅ Check-in panel refreshed.",
+            ephemeral=True,
+        )
+
+    @checkin.command(
+        name="notify",
+        description="Privately send every competitor the check-in panel link.",
+    )
+    async def notify(
+        self,
+        interaction: discord.Interaction,
+        tournament_id: int,
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        delivered, failed, skipped, status = await self.notify_competitors(
+            interaction.guild,
+            tournament_id,
+            # Staff may run this command repeatedly; only No Response players
+            # are selected on each run.
+            force=True,
+            actor_id=interaction.user.id,
+        )
+        if status == "panel_missing":
+            await interaction.followup.send(
+                "❌ No saved check-in panel was found for that event.",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            (
+                "✅ **Private check-in reminders completed**\n"
+                f"Delivered: **{delivered}**\n"
+                f"Could not DM: **{failed}**\n\n"
+                f"Already responded and skipped: **{skipped}**\n\n"
+                "Players who block server DMs must use the public check-in panel."
+            ),
+            ephemeral=True,
+        )
+
+    @checkin.command(
+        name="release-unconfirmed",
+        description="Release roster spots that received no check-in response.",
+    )
+    async def release_unconfirmed(
+        self,
+        interaction: discord.Interaction,
+        tournament_id: int,
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        is_open, reason = await self.checkin_is_open(tournament_id)
+        if is_open or reason != "Check-in is closed.":
+            await interaction.response.send_message(
+                "❌ This can only run after the configured check-in deadline.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        replacement = self.bot.get_cog("ReplacementCog")
+        if not replacement:
+            await interaction.followup.send(
+                "❌ The replacement system is unavailable.",
+                ephemeral=True,
+            )
+            return
+        released, skipped = await replacement.release_unchecked_players(
+            interaction.guild,
+            tournament_id,
+            actor_id=interaction.user.id,
+        )
+        await self.refresh_panel(interaction.guild, tournament_id)
+        await interaction.followup.send(
+            (
+                "✅ **Unconfirmed roster release completed**\n"
+                f"Newly released: **{released}**\n"
+                f"Already handled: **{skipped}**\n\n"
+                "Priority offers and public openings were posted automatically."
+            ),
             ephemeral=True,
         )
 

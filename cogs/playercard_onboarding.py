@@ -11,12 +11,13 @@ from discord.ext import commands
 
 from checks import require_staff
 from database import utc_now
+from server_architecture import channel_id
 
 
-PLAYER_CARD_CHANNEL_ID = 1520762933699936436
-PLAYER_CARD_PANEL_CHANNEL_ID = 1528147529022312499
-PLAYSTYLE_GUIDE_CHANNEL_ID = 1520604097336574055
-STRENGTH_GUIDE_CHANNEL_ID = 1522807902275108914
+PLAYER_CARD_CHANNEL_ID = channel_id("player_cards")
+PLAYER_CARD_PANEL_CHANNEL_ID = channel_id("player_card_studio")
+PLAYSTYLE_GUIDE_CHANNEL_ID = channel_id("playstyle_guide")
+STRENGTH_GUIDE_CHANNEL_ID = channel_id("strength_guide")
 
 PLAYSTYLES = {
     "Sniper": "Clinical long-range scorer focused on precision.",
@@ -77,35 +78,73 @@ def render_card(values: dict[str, str] | None = None) -> BytesIO:
     image = Image.open(template).convert("RGB")
     draw = ImageDraw.Draw(image)
     background = (9, 16, 39)
-    # Clear only the sample values while retaining the supplied header,
-    # icons, field labels, border, and spacing.
+    # Retain the original artwork and icons, but redraw the complete text
+    # area. Clearing only sample values damaged colons and caused new values
+    # to collide with labels on longer player details.
     regions = [
-        (680, 78, 818, 112),
-        (292, 145, 810, 201),
-        (252, 205, 810, 254),
-        (288, 261, 810, 312),
-        (288, 318, 810, 372),
-        (318, 375, 810, 431),
-        (435, 432, 810, 487),
+        (610, 77, 818, 113),
+        (112, 143, 810, 199),
+        (112, 201, 810, 257),
+        (112, 258, 810, 314),
+        (112, 315, 810, 371),
+        (112, 372, 810, 428),
+        (112, 429, 810, 488),
     ]
     for region in regions:
         draw.rectangle(region, fill=background)
     if values:
-        font_path = Path("C:/Windows/Fonts/arial.ttf")
-        font = ImageFont.truetype(str(font_path), 35) if font_path.exists() else ImageFont.load_default()
-        uid_font = ImageFont.truetype(str(font_path), 20) if font_path.exists() else ImageFont.load_default()
-        color = (225, 222, 229)
-        entries = [
-            ((300, 153), values["username"]),
-            ((260, 212), values["position"]),
-            ((296, 269), values["playstyle"]),
-            ((296, 326), values["ego"]),
-            ((326, 383), values["player_class"]),
-            ((443, 440), values["strength"]),
+        regular_path = Path("C:/Windows/Fonts/arial.ttf")
+        bold_path = Path("C:/Windows/Fonts/arialbd.ttf")
+
+        def font(path: Path, size: int):
+            return (
+                ImageFont.truetype(str(path), size)
+                if path.exists()
+                else ImageFont.load_default()
+            )
+
+        def fitted_font(text: str, max_width: int, start: int = 32):
+            size = start
+            selected = font(regular_path, size)
+            while size > 21 and draw.textbbox((0, 0), text, font=selected)[2] > max_width:
+                size -= 1
+                selected = font(regular_path, size)
+            return selected
+
+        label_font = font(bold_path, 31)
+        label_color = (245, 243, 247)
+        value_color = (220, 216, 226)
+        rows = [
+            ("Username:", values["username"], 151),
+            ("Primary Position:", values["position"], 209),
+            ("Archetype:", values["playstyle"], 266),
+            ("Ego Profile:", values["ego"], 323),
+            ("Player Class:", values["player_class"], 380),
+            ("Primary Strength:", values["strength"], 437),
         ]
-        draw.text((692, 84), values["uid"], fill=(170, 164, 177), font=uid_font)
-        for location, text in entries:
-            draw.text(location, text[:28], fill=color, font=font)
+        for label, raw_value, y in rows:
+            clean_value = tidy(str(raw_value))[:40]
+            draw.text((120, y), label, fill=label_color, font=label_font)
+            label_box = draw.textbbox((120, y), label, font=label_font)
+            value_x = label_box[2] + 12
+            available = max(80, 802 - value_x)
+            value_font = fitted_font(clean_value, available)
+            draw.text(
+                (value_x, y + 1),
+                clean_value,
+                fill=value_color,
+                font=value_font,
+            )
+
+        uid_text = f"UID: {tidy(values['uid'])}"
+        uid_font = fitted_font(uid_text, 198, start=19)
+        uid_box = draw.textbbox((0, 0), uid_text, font=uid_font)
+        draw.text(
+            (808 - uid_box[2], 84),
+            uid_text,
+            fill=(174, 168, 181),
+            font=uid_font,
+        )
     output = BytesIO()
     image.save(output, "PNG", optimize=True)
     output.seek(0)
@@ -519,10 +558,28 @@ class PlayerCardOnboardingCog(commands.Cog):
             }
             embed.add_field(
                 name="Missing or duplicated",
-                value="\n".join(f"• {labels[category]}" for category in invalid),
+                value="\n".join(
+                    (
+                        f"• **{labels[category]}**\n"
+                        f"  Detected: "
+                        f"{', '.join(roles.get(category, [])) or 'None'}"
+                    )
+                    for category in invalid
+                ),
                 inline=False,
             )
-            embed.set_footer(text="Remove extra roles if a category has more than one.")
+            embed.add_field(
+                name="✅ What to do",
+                value=(
+                    "Open the linked role channel and select the reaction whose "
+                    "**written label** matches your choice. Emoji appearance alone "
+                    "can be misleading. Keep exactly one role in each category."
+                ),
+                inline=False,
+            )
+            embed.set_footer(
+                text="The bot validates live role names and ignores emoji variations."
+            )
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
         from cogs.setup import split_role_name
@@ -721,6 +778,12 @@ class PlayerCardOnboardingCog(commands.Cog):
         access_changes, access_errors = await self._apply_cardholder_access(
             interaction.user,
         )
+        club_roles = self.bot.get_cog("ClubRolesCog")
+        if club_roles:
+            await club_roles.sync_member(
+                interaction.user,
+                reason="Completed Globo Sports Player Card",
+            )
         event_note = str(tournament_id) if tournament_id is not None else "none"
         await self.bot.db.audit(
             interaction.guild_id,

@@ -39,8 +39,7 @@ ROLE_ALIASES = {
         "gk", "goalkeeper", "keeper",
         "defender", "defence", "defense",
         "midfielder", "midfield",
-        "forward", "attacker", "attack",
-        "flexible", "utility",
+        "attacker", "attack",
     },
     "playstyle": {
         "sniper", "predator", "phantom", "destroyer",

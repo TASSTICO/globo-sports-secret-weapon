@@ -132,6 +132,107 @@ class CommissionerCog(commands.Cog):
         destination = await self.bot.db.backup(reason="commissioner")
         await interaction.followup.send(f"✅ Backup created: `{destination}`", ephemeral=True)
 
+    @commissioner.command(
+        name="evidence-override",
+        description="Certify a series result while leaving a missing game's stats blank.",
+    )
+    async def evidence_override(
+        self,
+        interaction: discord.Interaction,
+        match_id: int,
+        missing_game_number: app_commands.Range[int, 1, 3],
+        known_winner_team_id: int,
+        reason: str,
+        evidence_basis: str,
+        confirmation: str,
+    ):
+        if not await require_commissioner(interaction):
+            return
+        required = f"OVERRIDE MATCH {match_id}"
+        if confirmation.strip().upper() != required:
+            await interaction.response.send_message(
+                f"Confirmation must be exactly `{required}`.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        backup = await self.bot.db.backup(reason=f"evidence_override_m{match_id}")
+        try:
+            exception_id = await self.bot.db.grant_series_result_exception(
+                guild_id=interaction.guild_id,
+                match_id=match_id,
+                missing_game_number=missing_game_number,
+                known_winner_team_id=known_winner_team_id,
+                reason=reason,
+                evidence_basis=evidence_basis,
+                approved_by=interaction.user.id,
+            )
+        except ValueError as exc:
+            await interaction.followup.send(
+                f"Override blocked: {exc}\nBackup preserved: `{backup}`",
+                ephemeral=True,
+            )
+            return
+        embed = discord.Embed(
+            title=f"Match {match_id} — Series Result Certified",
+            description=(
+                f"Known winning team ID: `{known_winner_team_id}`\n"
+                f"Missing evidence: Game {missing_game_number}\n\n"
+                "The approved Best-of-3 result counts toward team standings. "
+                "No score, goals, assists, interceptions, saves, MVPs, goal "
+                "difference, or goals-scored values were invented for the "
+                "missing game."
+            ),
+            color=discord.Color.orange(),
+        )
+        embed.add_field(name="Reason", value=reason[:1000], inline=False)
+        embed.add_field(
+            name="Status",
+            value=(
+                "Series result: **Official**\n"
+                "Missing-game statistics: **Incomplete**\n"
+                "Player performance order: **Provisional**"
+            ),
+            inline=False,
+        )
+        embed.set_footer(
+            text=f"Evidence exception #{exception_id} • Reversible • Fully audited"
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @commissioner.command(
+        name="revoke-evidence-override",
+        description="Revoke a series-only missing-evidence ruling.",
+    )
+    async def revoke_evidence_override(
+        self,
+        interaction: discord.Interaction,
+        exception_id: int,
+        reason: str,
+    ):
+        if not await require_commissioner(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        backup = await self.bot.db.backup(reason=f"revoke_evidence_{exception_id}")
+        try:
+            await self.bot.db.revoke_series_result_exception(
+                guild_id=interaction.guild_id,
+                exception_id=exception_id,
+                revoked_by=interaction.user.id,
+                reason=reason,
+            )
+        except ValueError as exc:
+            await interaction.followup.send(
+                f"Revocation blocked: {exc}\nBackup preserved: `{backup}`",
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            f"Evidence exception `{exception_id}` revoked. The original audit "
+            "record and backup remain preserved.",
+            ephemeral=True,
+        )
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(CommissionerCog(bot))

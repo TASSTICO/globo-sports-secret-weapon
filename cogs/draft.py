@@ -54,13 +54,24 @@ class DraftCog(commands.Cog):
             await interaction.response.send_message("❌ Player already drafted.", ephemeral=True)
             return
         pick_no = state["current_pick"] + 1
+        player_cog = self.bot.get_cog("PlayerCog")
+        position = (
+            await player_cog.registered_position(member)
+            if player_cog else None
+        )
+        if not position:
+            await interaction.response.send_message(
+                "That player must choose exactly one Position role before being drafted.",
+                ephemeral=True,
+            )
+            return
         await self.bot.db.execute(
             "INSERT INTO draft_picks(tournament_id,pick_number,team_id,user_id,display_name,picked_at) VALUES(?,?,?,?,?,?)",
             (tournament_id, pick_no, team_id, member.id, member.display_name, utc_now()),
         )
         await self.bot.db.execute(
-            "INSERT INTO roster_members(tournament_id,team_id,user_id,display_name,position,is_sub) VALUES(?,?,?,?, 'Flexible',0)",
-            (tournament_id, team_id, member.id, member.display_name),
+            "INSERT INTO roster_members(tournament_id,team_id,user_id,display_name,position,is_sub) VALUES(?,?,?,?,?,0)",
+            (tournament_id, team_id, member.id, member.display_name, position),
         )
         await self.bot.db.execute("UPDATE draft_state SET current_pick=?,updated_at=? WHERE tournament_id=?", (pick_no, utc_now(), tournament_id))
         await interaction.response.send_message(f"✅ {team['emoji']} **{team['name']}** selected {member.mention}.")

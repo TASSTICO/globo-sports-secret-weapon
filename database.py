@@ -56,6 +56,473 @@ class Database:
         assert self.connection
         return self.connection
 
+    async def apply_ladder_result(
+        self,
+        *,
+        challenge_id: int,
+        reviewer_id: int,
+        review_note: str,
+    ) -> tuple[aiosqlite.Row, str, int]:
+        """Approve one ladder series and move ranks as one idempotent transaction."""
+        assert self.connection
+        async with self._write_lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (
+                    await self.connection.execute(
+                        """SELECT c.*,d.challenger_score,d.defender_score,d.evidence_url
+                           FROM challenges c
+                           JOIN ladder_challenge_details d ON d.challenge_id=c.id
+                           WHERE c.id=? AND c.status='awaiting_review'""",
+                        (challenge_id,),
+                    )
+                ).fetchone()
+                if not row:
+                    raise ValueError("No submitted result is awaiting review.")
+                scores = (row["challenger_score"], row["defender_score"])
+                if (
+                    any(score is None for score in scores)
+                    or max(scores) != 2
+                    or min(scores) not in (0, 1)
+                    or scores[0] == scores[1]
+                ):
+                    raise ValueError("The submitted Best-of-3 score is invalid.")
+                evidence = [
+                    value.strip()
+                    for value in (row["evidence_url"] or "").splitlines()
+                    if value.strip()
+                ]
+                if len(evidence) != sum(scores) or len(evidence) != len(set(evidence)):
+                    raise ValueError(
+                        "The series does not have one unique game sheet per game."
+                    )
+
+                climbed = 0
+                if row["challenger_score"] > row["defender_score"]:
+                    challenger = await (
+                        await self.connection.execute(
+                            """SELECT * FROM placement_rankings
+                               WHERE user_id=? ORDER BY generated_at DESC LIMIT 1""",
+                            (row["challenger_id"],),
+                        )
+                    ).fetchone()
+                    defender = await (
+                        await self.connection.execute(
+                            """SELECT * FROM placement_rankings
+                               WHERE user_id=? ORDER BY generated_at DESC LIMIT 1""",
+                            (row["defender_id"],),
+                        )
+                    ).fetchone()
+                    if not challenger or not defender:
+                        raise ValueError("A captain placement record is missing.")
+                    tournament_id = defender["tournament_id"]
+                    target_rank = row["defender_rank"]
+                    current_rank = challenger["rank_number"] or 26
+                    await self.connection.execute(
+                        """UPDATE placement_rankings SET rank_number=rank_number+1
+                           WHERE tournament_id=? AND rank_number>=? AND rank_number<?""",
+                        (tournament_id, target_rank, current_rank),
+                    )
+                    await self.connection.execute(
+                        """UPDATE placement_rankings SET rank_number=?
+                           WHERE tournament_id=? AND user_id=?""",
+                        (target_rank, tournament_id, row["challenger_id"]),
+                    )
+                    await self.connection.execute(
+                        """UPDATE placement_rankings SET rank_number=NULL
+                           WHERE tournament_id=? AND rank_number>25""",
+                        (tournament_id,),
+                    )
+                    climbed = current_rank - target_rank
+                    previous = "Unranked" if current_rank == 26 else f"#{current_rank}"
+                    movement = (
+                        f"<@{row['challenger_id']}> moved from **{previous}** "
+                        f"to **#{target_rank}**.\nPlayers previously ranked "
+                        f"**#{target_rank}–#{current_rank - 1}** shifted down one place."
+                    )
+                else:
+                    movement = (
+                        f"<@{row['defender_id']}> successfully defended "
+                        f"**#{row['defender_rank']}**.\nNo Top 25 positions changed."
+                    )
+
+                now = utc_now()
+                await self.connection.execute(
+                    "UPDATE challenges SET status='completed',completed_at=? WHERE id=?",
+                    (now, challenge_id),
+                )
+                await self.connection.execute(
+                    """UPDATE ladder_challenge_details SET review_note=?,reviewed_by=?,
+                       reviewed_at=? WHERE challenge_id=?""",
+                    (review_note[:500], reviewer_id, now, challenge_id),
+                )
+                marker = await (
+                    await self.connection.execute(
+                        """SELECT challenge_id FROM challenge_stats_applied
+                           WHERE challenge_id=?""",
+                        (challenge_id,),
+                    )
+                ).fetchone()
+                if marker:
+                    raise ValueError("This challenge's statistics were already applied.")
+                challenger_won = (
+                    row["challenger_score"] > row["defender_score"]
+                )
+                updates = (
+                    (
+                        row["challenger_id"],
+                        int(challenger_won),
+                        int(not challenger_won),
+                        row["challenger_score"],
+                        row["defender_score"],
+                        1,
+                        0,
+                        int(challenger_won),
+                        0,
+                        climbed if challenger_won else 0,
+                    ),
+                    (
+                        row["defender_id"],
+                        int(not challenger_won),
+                        int(challenger_won),
+                        row["defender_score"],
+                        row["challenger_score"],
+                        0,
+                        1,
+                        0,
+                        int(not challenger_won),
+                        0,
+                    ),
+                )
+                for (
+                    user_id,
+                    wins,
+                    losses,
+                    games_won,
+                    games_lost,
+                    issued,
+                    defenses,
+                    successful_challenges,
+                    successful_defenses,
+                    player_climbed,
+                ) in updates:
+                    await self.connection.execute(
+                        """INSERT INTO challenge_player_stats(
+                           guild_id,user_id,matches,wins,losses,games_won,games_lost,
+                           challenges_issued,defenses,successful_challenges,
+                           successful_defenses,current_streak,best_streak,
+                           ranks_climbed,updated_at)
+                           VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(guild_id,user_id) DO UPDATE SET
+                           matches=matches+1,wins=wins+excluded.wins,
+                           losses=losses+excluded.losses,
+                           games_won=games_won+excluded.games_won,
+                           games_lost=games_lost+excluded.games_lost,
+                           challenges_issued=challenges_issued+excluded.challenges_issued,
+                           defenses=defenses+excluded.defenses,
+                           successful_challenges=successful_challenges+
+                               excluded.successful_challenges,
+                           successful_defenses=successful_defenses+
+                               excluded.successful_defenses,
+                           current_streak=CASE WHEN excluded.wins=1
+                               THEN current_streak+1 ELSE 0 END,
+                           best_streak=MAX(best_streak,CASE WHEN excluded.wins=1
+                               THEN current_streak+1 ELSE best_streak END),
+                           ranks_climbed=ranks_climbed+excluded.ranks_climbed,
+                           updated_at=excluded.updated_at""",
+                        (
+                            row["guild_id"],
+                            user_id,
+                            wins,
+                            losses,
+                            games_won,
+                            games_lost,
+                            issued,
+                            defenses,
+                            successful_challenges,
+                            successful_defenses,
+                            wins,
+                            wins,
+                            player_climbed,
+                            now,
+                        ),
+                    )
+                await self.connection.execute(
+                    """INSERT INTO challenge_stats_applied(challenge_id,applied_at)
+                       VALUES(?,?)""",
+                    (challenge_id, now),
+                )
+                await self.connection.commit()
+                return row, movement, climbed
+            except Exception:
+                await self.connection.rollback()
+                raise
+
+    async def replace_ladder_squad(
+        self,
+        *,
+        challenge_id: int,
+        side: str,
+        captain_id: int,
+        starter_ids: tuple[int, int],
+        substitute_id: int | None,
+        actor_id: int,
+        server_region: str = "Central",
+    ) -> None:
+        """Atomically validate and replace one unlocked 3v3 challenge squad."""
+        assert self.connection
+        player_ids = [captain_id, *starter_ids]
+        if substitute_id is not None:
+            player_ids.append(substitute_id)
+        if len(player_ids) != len(set(player_ids)):
+            raise ValueError("A player can appear only once on a squad.")
+        if side not in {"challenger", "defender"}:
+            raise ValueError("Unknown challenge side.")
+
+        active_statuses = (
+            "pending",
+            "accepted",
+            "scheduled",
+            "awaiting_review",
+            "overdue",
+        )
+        async with self._write_lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                challenge = await (
+                    await self.connection.execute(
+                        "SELECT status FROM challenges WHERE id=?",
+                        (challenge_id,),
+                    )
+                ).fetchone()
+                if not challenge or challenge["status"] != "accepted":
+                    raise ValueError(
+                        "Squads may be changed only after acceptance and "
+                        "before the match time is confirmed."
+                    )
+                current = await (
+                    await self.connection.execute(
+                        """SELECT locked_at FROM ladder_challenge_squads
+                           WHERE challenge_id=? AND side=?""",
+                        (challenge_id, side),
+                    )
+                ).fetchone()
+                if current and current["locked_at"]:
+                    raise ValueError("This squad is locked.")
+
+                placeholders = ",".join("?" for _ in player_ids)
+                status_marks = ",".join("?" for _ in active_statuses)
+                conflict = await (
+                    await self.connection.execute(
+                        f"""SELECT r.user_id FROM ladder_challenge_roster_members r
+                            JOIN challenges c ON c.id=r.challenge_id
+                            WHERE r.active=1
+                              AND r.user_id IN ({placeholders})
+                              AND c.status IN ({status_marks})
+                              AND r.challenge_id<>?
+                            LIMIT 1""",
+                        (*player_ids, *active_statuses, challenge_id),
+                    )
+                ).fetchone()
+                if conflict:
+                    raise ValueError(
+                        f"<@{conflict['user_id']}> is already locked into "
+                        "another active ladder challenge."
+                    )
+                opponent = await (
+                    await self.connection.execute(
+                        f"""SELECT user_id FROM ladder_challenge_roster_members
+                            WHERE challenge_id=? AND side<>? AND active=1
+                              AND user_id IN ({placeholders}) LIMIT 1""",
+                        (challenge_id, side, *player_ids),
+                    )
+                ).fetchone()
+                if opponent:
+                    raise ValueError(
+                        f"<@{opponent['user_id']}> is already on the opposing squad."
+                    )
+
+                now = utc_now()
+                await self.connection.execute(
+                    """INSERT INTO ladder_challenge_squads(
+                           challenge_id,side,server_region,updated_by,updated_at)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(challenge_id,side) DO UPDATE SET
+                           server_region=excluded.server_region,
+                           updated_by=excluded.updated_by,
+                           updated_at=excluded.updated_at""",
+                    (challenge_id, side, server_region, actor_id, now),
+                )
+                await self.connection.execute(
+                    """DELETE FROM ladder_challenge_roster_members
+                       WHERE challenge_id=? AND side=?""",
+                    (challenge_id, side),
+                )
+                members = [
+                    (captain_id, "captain"),
+                    (starter_ids[0], "starter"),
+                    (starter_ids[1], "starter"),
+                ]
+                if substitute_id is not None:
+                    members.append((substitute_id, "substitute"))
+                await self.connection.executemany(
+                    """INSERT INTO ladder_challenge_roster_members(
+                           challenge_id,side,user_id,squad_role,active,
+                           added_by,added_at)
+                       VALUES(?,?,?,?,1,?,?)""",
+                    [
+                        (
+                            challenge_id,
+                            side,
+                            user_id,
+                            squad_role,
+                            actor_id,
+                            now,
+                        )
+                        for user_id, squad_role in members
+                    ],
+                )
+                await self.connection.commit()
+            except Exception:
+                await self.connection.rollback()
+                raise
+
+    async def grant_series_result_exception(
+        self,
+        *,
+        guild_id: int,
+        match_id: int,
+        missing_game_number: int,
+        known_winner_team_id: int,
+        reason: str,
+        evidence_basis: str,
+        approved_by: int,
+    ) -> int:
+        """Record a reversible series-only ruling without inventing game stats."""
+        assert self.connection
+        if missing_game_number not in (1, 2, 3):
+            raise ValueError("Missing game number must be 1, 2, or 3.")
+        if len(reason.strip()) < 10 or len(evidence_basis.strip()) < 10:
+            raise ValueError("Provide a clear reason and evidence basis.")
+        async with self._write_lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                match = await (
+                    await self.connection.execute(
+                        """SELECT m.*,t.guild_id FROM matches m
+                           JOIN tournaments t ON t.id=m.tournament_id
+                           WHERE m.id=?""",
+                        (match_id,),
+                    )
+                ).fetchone()
+                if not match or match["guild_id"] != guild_id:
+                    raise ValueError("Match not found in this server.")
+                if known_winner_team_id not in (
+                    match["team1_id"],
+                    match["team2_id"],
+                ):
+                    raise ValueError("Known winner is not part of this match.")
+                if (
+                    match["status"] != "completed"
+                    or match["approved_by"] is None
+                    or match["team1_score"] is None
+                    or match["team2_score"] is None
+                ):
+                    raise ValueError(
+                        "The staff-approved series result must exist first."
+                    )
+                expected_winner = (
+                    match["team1_id"]
+                    if match["team1_score"] > match["team2_score"]
+                    else match["team2_id"]
+                )
+                if expected_winner != known_winner_team_id:
+                    raise ValueError(
+                        "Known winner contradicts the approved series result."
+                    )
+                now = utc_now()
+                cursor = await self.connection.execute(
+                    """INSERT INTO match_evidence_exceptions(
+                       guild_id,tournament_id,match_id,scope,missing_game_number,
+                       known_winner_team_id,reason,evidence_basis,approved_by,approved_at)
+                       VALUES(?,?,?,'series_result_only',?,?,?,?,?,?)""",
+                    (
+                        guild_id,
+                        match["tournament_id"],
+                        match_id,
+                        missing_game_number,
+                        known_winner_team_id,
+                        reason.strip()[:1000],
+                        evidence_basis.strip()[:1500],
+                        approved_by,
+                        now,
+                    ),
+                )
+                await self.connection.execute(
+                    """INSERT INTO audit_log(
+                       guild_id,actor_id,action,details,created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        guild_id,
+                        approved_by,
+                        "commissioner.series_result_only_exception",
+                        (
+                            f"match={match_id};missing_game={missing_game_number};"
+                            f"known_winner_team={known_winner_team_id};"
+                            "player_stats=not_awarded;gd_gf=not_overridden"
+                        ),
+                        now,
+                    ),
+                )
+                await self.connection.commit()
+                return cursor.lastrowid
+            except Exception:
+                await self.connection.rollback()
+                raise
+
+    async def revoke_series_result_exception(
+        self,
+        *,
+        guild_id: int,
+        exception_id: int,
+        revoked_by: int,
+        reason: str,
+    ) -> None:
+        assert self.connection
+        async with self._write_lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await self.connection.execute(
+                    """UPDATE match_evidence_exceptions
+                       SET revoked_by=?,revoked_at=?,revocation_reason=?
+                       WHERE id=? AND guild_id=? AND revoked_at IS NULL""",
+                    (
+                        revoked_by,
+                        utc_now(),
+                        reason.strip()[:1000],
+                        exception_id,
+                        guild_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("Active evidence exception not found.")
+                await self.connection.execute(
+                    """INSERT INTO audit_log(
+                       guild_id,actor_id,action,details,created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        guild_id,
+                        revoked_by,
+                        "commissioner.series_result_only_exception_revoked",
+                        f"exception={exception_id};reason={reason.strip()[:500]}",
+                        utc_now(),
+                    ),
+                )
+                await self.connection.commit()
+            except Exception:
+                await self.connection.rollback()
+                raise
+
     async def backup(self, *, reason: str = "manual") -> Path:
         """Create a consistent online SQLite backup, including WAL content."""
         assert self.connection
@@ -140,7 +607,7 @@ class Database:
                 team_id INTEGER NOT NULL,
                 user_id INTEGER,
                 display_name TEXT NOT NULL,
-                position TEXT NOT NULL DEFAULT 'Flexible',
+                position TEXT NOT NULL DEFAULT '',
                 is_sub INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(tournament_id, display_name),
                 FOREIGN KEY(tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE,
@@ -440,6 +907,22 @@ class Database:
             (5, "screenshot_stat_batches", _SCREENSHOT_STATS_SCHEMA),
             (6, "event_operations", _EVENT_OPERATIONS_SCHEMA),
             (7, "self_service_player_cards", _SELF_SERVICE_CARDS_SCHEMA),
+            (8, "attacker_position_name", _ATTACKER_POSITION_MIGRATION),
+            (9, "ordered_substitute_offers", _ORDERED_SUBSTITUTE_OFFERS_MIGRATION),
+            (10, "ladder_challenge_center", _LADDER_CHALLENGE_SCHEMA),
+            (11, "ladder_staff_ticket_feed", _LADDER_STAFF_FEED_MIGRATION),
+            (12, "separate_ladder_statistics", _LADDER_STATISTICS_SCHEMA),
+            (13, "dedicated_rankings_channel", _DEDICATED_RANKINGS_CHANNEL_MIGRATION),
+            (14, "toxicity_deescalation_cases", _TOXICITY_CASES_SCHEMA),
+            (15, "moderation_channel_watch", _MODERATION_WATCH_SCHEMA),
+            (16, "automatic_match_result_intake", _AUTOMATIC_RESULT_INTAKE_SCHEMA),
+            (17, "duplicate_image_protection", _DUPLICATE_IMAGE_PROTECTION_SCHEMA),
+            (18, "thousand_player_scale_indexes", _THOUSAND_PLAYER_SCALE_INDEXES),
+            (19, "perceptual_duplicate_image_protection", _PERCEPTUAL_DUPLICATE_SCHEMA),
+            (20, "verified_evidence_archives", _EVIDENCE_ARCHIVE_SCHEMA),
+            (21, "authoritative_tournament_workflow", _AUTHORITATIVE_WORKFLOW_SCHEMA),
+            (22, "ladder_3v3_squads", _LADDER_3V3_SQUADS_SCHEMA),
+            (23, "series_result_evidence_exceptions", _SERIES_RESULT_EXCEPTION_SCHEMA),
         ]
         for version, name, script in migrations:
             if version in applied:
@@ -479,6 +962,409 @@ class Database:
             "INSERT INTO audit_log(guild_id,actor_id,action,details,created_at) VALUES(?,?,?,?,?)",
             (guild_id, actor_id, action, details, utc_now()),
         )
+
+_ATTACKER_POSITION_MIGRATION = """
+UPDATE roster_members
+SET position='Attacker'
+WHERE lower(trim(position))='forward';
+
+UPDATE replacement_queue
+SET preferred_positions='Attacker'
+WHERE lower(trim(preferred_positions))='forward';
+
+UPDATE roster_openings
+SET position='Attacker'
+WHERE lower(trim(position))='forward';
+
+UPDATE player_card_details
+SET position='Attacker'
+WHERE lower(trim(position))='forward';
+"""
+
+_TOXICITY_CASES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS toxicity_cases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER,
+    issued_by INTEGER NOT NULL,
+    primary_user_id INTEGER NOT NULL,
+    secondary_user_id INTEGER,
+    reason TEXT NOT NULL DEFAULT '',
+    primary_strike INTEGER NOT NULL,
+    secondary_strike INTEGER,
+    primary_acknowledged_at TEXT,
+    secondary_acknowledged_at TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    resolution_note TEXT,
+    resolved_by INTEGER,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_toxicity_cases_guild_status
+ON toxicity_cases(guild_id, status, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_toxicity_cases_primary
+ON toxicity_cases(guild_id, primary_user_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_toxicity_cases_secondary
+ON toxicity_cases(guild_id, secondary_user_id, created_at);
+"""
+
+_MODERATION_WATCH_SCHEMA = """
+CREATE TABLE IF NOT EXISTS moderation_watch_channels (
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    configured_by INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(guild_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS moderation_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    trigger_user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'staff_review',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_moderation_incidents_guild_time
+ON moderation_incidents(guild_id, created_at);
+"""
+
+_AUTOMATIC_RESULT_INTAKE_SCHEMA = """
+ALTER TABLE scoreboard_submissions ADD COLUMN source_message_id INTEGER;
+ALTER TABLE stat_scan_batches ADD COLUMN source_message_id INTEGER;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scoreboard_source_message
+ON scoreboard_submissions(source_message_id)
+WHERE source_message_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_stat_batch_source_message
+ON stat_scan_batches(source_message_id)
+WHERE source_message_id IS NOT NULL;
+"""
+
+_DUPLICATE_IMAGE_PROTECTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS processed_match_images (
+    content_hash TEXT PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    attachment_url TEXT NOT NULL,
+    match_id INTEGER,
+    batch_id INTEGER,
+    processed_at TEXT NOT NULL,
+    FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE SET NULL,
+    FOREIGN KEY(batch_id) REFERENCES stat_scan_batches(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_processed_match_images_message
+ON processed_match_images(message_id);
+"""
+
+_THOUSAND_PLAYER_SCALE_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_registrations_event_status_time
+ON registrations(tournament_id,status,registered_at,user_id);
+
+CREATE INDEX IF NOT EXISTS idx_roster_event_user_team
+ON roster_members(tournament_id,user_id,team_id);
+
+CREATE INDEX IF NOT EXISTS idx_checkins_event_status_user
+ON checkins(tournament_id,status,user_id);
+
+CREATE INDEX IF NOT EXISTS idx_replacement_queue_event_status_time
+ON replacement_queue(tournament_id,status,joined_at,user_id);
+
+CREATE INDEX IF NOT EXISTS idx_player_event_rank
+ON player_event_stats(tournament_id,performance_points DESC,user_id);
+
+CREATE INDEX IF NOT EXISTS idx_career_stats_guild_user
+ON career_match_stats(guild_id,user_id,match_id);
+
+CREATE INDEX IF NOT EXISTS idx_stat_batches_match_status
+ON stat_scan_batches(match_id,status,id);
+
+CREATE INDEX IF NOT EXISTS idx_stat_rows_batch_user
+ON stat_scan_rows(batch_id,user_id,team_id);
+
+CREATE INDEX IF NOT EXISTS idx_scoreboard_match_status
+ON scoreboard_submissions(match_id,status,id);
+
+CREATE INDEX IF NOT EXISTS idx_profiles_guild_rematch
+ON player_profiles(guild_id,rematch_name);
+
+CREATE INDEX IF NOT EXISTS idx_alias_lookup
+ON player_aliases(guild_id,alias,user_id);
+"""
+
+_PERCEPTUAL_DUPLICATE_SCHEMA = """
+ALTER TABLE processed_match_images ADD COLUMN perceptual_hash TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_processed_images_perceptual
+ON processed_match_images(guild_id,perceptual_hash)
+WHERE perceptual_hash IS NOT NULL;
+"""
+
+_EVIDENCE_ARCHIVE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS evidence_archives (
+    source_message_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    source_channel_id INTEGER NOT NULL,
+    archive_channel_id INTEGER NOT NULL,
+    archive_message_id INTEGER NOT NULL,
+    match_id INTEGER NOT NULL,
+    archived_at TEXT NOT NULL,
+    FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_archives_match
+ON evidence_archives(match_id,archive_message_id);
+"""
+
+_AUTHORITATIVE_WORKFLOW_SCHEMA = """
+CREATE TABLE IF NOT EXISTS match_workflow (
+    match_id INTEGER PRIMARY KEY REFERENCES matches(id) ON DELETE CASCADE,
+    guild_id INTEGER NOT NULL,
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    state TEXT NOT NULL DEFAULT 'scheduled'
+        CHECK(state IN (
+            'scheduled','missing_evidence','evidence_received',
+            'extraction_review','identity_review','ready_for_approval',
+            'approved','published','archived','needs_correction',
+            'rejected','voided','reopened'
+        )),
+    public_state TEXT NOT NULL DEFAULT 'provisional'
+        CHECK(public_state IN (
+            'provisional','evidence_complete','official','archived'
+        )),
+    required_game_sheets INTEGER NOT NULL DEFAULT 0,
+    received_game_sheets INTEGER NOT NULL DEFAULT 0,
+    expected_players INTEGER NOT NULL DEFAULT 10,
+    linked_players INTEGER NOT NULL DEFAULT 0,
+    series_result_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(series_result_status IN ('pending','approved','rejected','voided')),
+    player_stats_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(player_stats_status IN ('pending','approved','rejected','voided')),
+    state_reason TEXT,
+    updated_by INTEGER,
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    published_at TEXT,
+    archived_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS match_workflow_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+    from_state TEXT,
+    to_state TEXT NOT NULL,
+    public_state TEXT NOT NULL,
+    actor_id INTEGER,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_participants (
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL,
+    team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+    participation_class TEXT NOT NULL
+        CHECK(participation_class IN (
+            'roster_starter','permanent_replacement','temporary_fill_in',
+            'unused_substitute','withdrawn'
+        )),
+    games_played INTEGER NOT NULL DEFAULT 0,
+    ranking_eligible INTEGER NOT NULL DEFAULT 0
+        CHECK(ranking_eligible IN (0,1)),
+    award_eligible INTEGER NOT NULL DEFAULT 0
+        CHECK(award_eligible IN (0,1)),
+    source TEXT NOT NULL DEFAULT 'automatic',
+    updated_by INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(tournament_id,user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_match_workflow_event_state
+ON match_workflow(tournament_id,state,match_id);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_transitions_match
+ON match_workflow_transitions(match_id,id);
+
+CREATE INDEX IF NOT EXISTS idx_event_participants_team_class
+ON event_participants(tournament_id,team_id,participation_class,user_id);
+"""
+
+_ORDERED_SUBSTITUTE_OFFERS_MIGRATION = """
+ALTER TABLE replacement_offers ADD COLUMN opening_id INTEGER REFERENCES roster_openings(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_replacement_offer_opening
+ON replacement_offers(opening_id,status,expires_at);
+"""
+
+_LADDER_CHALLENGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ladder_settings (
+    guild_id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    panel_thread_id INTEGER,
+    panel_message_id INTEGER,
+    timezone TEXT NOT NULL DEFAULT 'America/New_York',
+    last_window_state TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ladder_challenge_details (
+    challenge_id INTEGER PRIMARY KEY,
+    deadline_at TEXT NOT NULL,
+    proposed_times TEXT NOT NULL DEFAULT '',
+    scheduled_at TEXT,
+    challenger_checked_in_at TEXT,
+    defender_checked_in_at TEXT,
+    challenger_score INTEGER,
+    defender_score INTEGER,
+    result_reported_by INTEGER,
+    evidence_url TEXT,
+    review_note TEXT,
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    announcement_thread_id INTEGER,
+    announcement_message_id INTEGER,
+    FOREIGN KEY(challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_challenges_active_players
+ON challenges(guild_id,status,challenger_id,defender_id);
+CREATE INDEX IF NOT EXISTS idx_ladder_deadlines
+ON ladder_challenge_details(deadline_at,scheduled_at);
+"""
+
+_LADDER_3V3_SQUADS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ladder_challenge_squads (
+    challenge_id INTEGER NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    side TEXT NOT NULL CHECK(side IN ('challenger','defender')),
+    server_region TEXT NOT NULL DEFAULT 'Central',
+    locked_at TEXT,
+    updated_by INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(challenge_id,side)
+);
+
+CREATE TABLE IF NOT EXISTS ladder_challenge_roster_members (
+    challenge_id INTEGER NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    side TEXT NOT NULL CHECK(side IN ('challenger','defender')),
+    user_id INTEGER NOT NULL,
+    squad_role TEXT NOT NULL
+        CHECK(squad_role IN ('captain','starter','substitute')),
+    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+    added_by INTEGER NOT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY(challenge_id,user_id),
+    FOREIGN KEY(challenge_id,side)
+        REFERENCES ladder_challenge_squads(challenge_id,side)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_ladder_roster_active_player
+ON ladder_challenge_roster_members(user_id,active,challenge_id);
+
+CREATE INDEX IF NOT EXISTS idx_ladder_roster_challenge_side
+ON ladder_challenge_roster_members(challenge_id,side,squad_role,active);
+
+CREATE TABLE IF NOT EXISTS ladder_challenge_checkins (
+    challenge_id INTEGER NOT NULL REFERENCES challenges(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL,
+    checked_in_at TEXT NOT NULL,
+    PRIMARY KEY(challenge_id,user_id),
+    FOREIGN KEY(challenge_id,user_id)
+        REFERENCES ladder_challenge_roster_members(challenge_id,user_id)
+        ON DELETE CASCADE
+);
+"""
+
+_SERIES_RESULT_EXCEPTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS match_evidence_exceptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+    match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'series_result_only'
+        CHECK(scope='series_result_only'),
+    missing_game_number INTEGER NOT NULL CHECK(missing_game_number BETWEEN 1 AND 3),
+    known_winner_team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE RESTRICT,
+    reason TEXT NOT NULL,
+    evidence_basis TEXT NOT NULL,
+    approved_by INTEGER NOT NULL,
+    approved_at TEXT NOT NULL,
+    revoked_by INTEGER,
+    revoked_at TEXT,
+    revocation_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_match_evidence_exception_active
+ON match_evidence_exceptions(match_id,missing_game_number)
+WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_match_evidence_exception_tournament
+ON match_evidence_exceptions(tournament_id,match_id,revoked_at);
+"""
+
+_LADDER_STAFF_FEED_MIGRATION = """
+ALTER TABLE ladder_settings ADD COLUMN staff_channel_id INTEGER;
+"""
+
+_LADDER_STATISTICS_SCHEMA = """
+ALTER TABLE ladder_settings ADD COLUMN leaderboard_message_id INTEGER;
+
+CREATE TABLE IF NOT EXISTS challenge_player_stats (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    matches INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    games_won INTEGER NOT NULL DEFAULT 0,
+    games_lost INTEGER NOT NULL DEFAULT 0,
+    challenges_issued INTEGER NOT NULL DEFAULT 0,
+    defenses INTEGER NOT NULL DEFAULT 0,
+    successful_challenges INTEGER NOT NULL DEFAULT 0,
+    successful_defenses INTEGER NOT NULL DEFAULT 0,
+    current_streak INTEGER NOT NULL DEFAULT 0,
+    best_streak INTEGER NOT NULL DEFAULT 0,
+    ranks_climbed INTEGER NOT NULL DEFAULT 0,
+    goals INTEGER NOT NULL DEFAULT 0,
+    assists INTEGER NOT NULL DEFAULT 0,
+    interceptions INTEGER NOT NULL DEFAULT 0,
+    saves INTEGER NOT NULL DEFAULT 0,
+    mvps INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(guild_id,user_id)
+);
+
+CREATE TABLE IF NOT EXISTS challenge_stats_applied (
+    challenge_id INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL,
+    FOREIGN KEY(challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS challenge_player_performance (
+    challenge_id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    goals INTEGER NOT NULL DEFAULT 0,
+    assists INTEGER NOT NULL DEFAULT 0,
+    interceptions INTEGER NOT NULL DEFAULT 0,
+    saves INTEGER NOT NULL DEFAULT 0,
+    mvps INTEGER NOT NULL DEFAULT 0,
+    approved_by INTEGER NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY(challenge_id,user_id),
+    FOREIGN KEY(challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
+);
+"""
+
+_DEDICATED_RANKINGS_CHANNEL_MIGRATION = """
+ALTER TABLE ladder_settings ADD COLUMN leaderboard_channel_id INTEGER;
+"""
 
 
 _OPERATIONAL_SCHEMA = """
@@ -705,7 +1591,7 @@ CREATE TABLE IF NOT EXISTS roster_openings (
     roster_member_id INTEGER NOT NULL,
     absent_user_id INTEGER,
     absent_display_name TEXT NOT NULL,
-    position TEXT NOT NULL DEFAULT 'Flexible',
+    position TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'open',
     posted_by INTEGER NOT NULL,
     channel_id INTEGER,

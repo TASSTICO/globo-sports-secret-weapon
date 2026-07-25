@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from checks import require_match_participant, require_staff
+from checks import require_match_participant, require_staff, serialized
 
 
 def round_robin(team_ids: list[int]) -> list[list[tuple[int, int]]]:
@@ -28,6 +29,7 @@ class MatchCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._result_lock = asyncio.Lock()
 
     @match.command(name="generate-round-robin", description="Generate the full schedule.")
     async def generate(self, interaction: discord.Interaction, tournament_id: int, replace_existing: bool = False):
@@ -104,6 +106,7 @@ class MatchCog(commands.Cog):
         await interaction.response.send_message("✅ Result reported and waiting for approval.", ephemeral=True)
 
     @match.command(name="approve", description="Approve a reported result.")
+    @serialized("_result_lock")
     async def approve(self, interaction: discord.Interaction, match_id: int):
         if not await require_staff(interaction):
             return

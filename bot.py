@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import traceback
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -12,6 +13,33 @@ from discord.ext import commands
 from config import settings
 from database import Database
 
+_INSTANCE_LOCK = None
+
+
+def acquire_single_instance_lock() -> None:
+    """Prevent two local copies from responding to the same Discord interaction."""
+    global _INSTANCE_LOCK
+    lock_path = Path(".globo_bot.lock")
+    lock = lock_path.open("a+b")
+    lock.seek(0, os.SEEK_END)
+    if lock.tell() == 0:
+        lock.write(b"0")
+        lock.flush()
+    lock.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock.close()
+        raise RuntimeError(
+            "Globo Sports Bot is already running. Use the existing terminal "
+            "instead of starting another copy."
+        ) from exc
+    _INSTANCE_LOCK = lock
 
 Path("logs").mkdir(exist_ok=True)
 logging.basicConfig(
@@ -34,6 +62,12 @@ EXTENSIONS = [
     "cogs.stat_scanner",
     "cogs.operations",
     "cogs.playercard_onboarding",
+    "cogs.automation",
+    "cogs.moderation",
+    "cogs.group_up",
+    "cogs.event_calendar",
+    "cogs.club_hub",
+    "cogs.club_roles",
 ]
 
 intents = discord.Intents.default()
@@ -143,6 +177,11 @@ class GloboBot(commands.Bot):
 
 
 def main() -> None:
+    try:
+        acquire_single_instance_lock()
+    except RuntimeError as exc:
+        print(f"⚠️ {exc}")
+        raise SystemExit(73) from None
     GloboBot().run(settings.token)
 
 

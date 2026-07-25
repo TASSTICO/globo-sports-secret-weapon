@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 import ast
+from types import SimpleNamespace
 
 os.environ.setdefault("DISCORD_TOKEN", "offline-test-token")
 
@@ -15,6 +16,7 @@ from discord.ext import commands
 
 from bot import EXTENSIONS
 from database import Database
+from cogs.stat_scanner import StatScannerCog
 
 
 BASELINE_COMMANDS = {
@@ -43,6 +45,16 @@ REQUIRED_NEW_COMMANDS = {
     "career profile", "career record-match", "team my-team", "team create-headquarters",
     "admin preflight", "team add", "team validate", "team sync-headquarters",
     "bracket generate", "bracket report", "bracket view",
+    "replacement post-opening", "replacement openings",
+    "stat-scan submit", "stat-scan review", "stat-scan assign", "stat-scan approve",
+    "stat-scan reject", "stat-key show", "stat-key set",
+    "stat-scan queue", "stat-scan validate", "stat-scan event-audit", "stat-scan export",
+    "operations dashboard", "operations recover", "operations preflight", "operations rehearse",
+    "event-state set", "event-state history", "dispute open", "dispute list", "dispute resolve",
+    "match-room create", "match-room close", "match-correction apply", "match-correction history",
+    "playercard-form create", "playercard-form template", "playercard-form options",
+    "playercard-form post-panel", "playercard-form import-existing",
+    "playercard-form sync-access",
 }
 
 
@@ -70,7 +82,47 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         row = await db.fetchone("SELECT setting_value FROM guild_settings WHERE guild_id=1 AND setting_key='staff_role_id'")
         self.assertEqual(row["setting_value"], "123")
         versions = await db.fetchall("SELECT version FROM schema_migrations")
-        self.assertEqual([row["version"] for row in versions], [1, 2, 3])
+        self.assertEqual(
+            [row["version"] for row in versions],
+            list(range(1, 24)),
+        )
+        workflow_tables = {
+            row["name"]
+            for row in await db.fetchall(
+                """SELECT name FROM sqlite_master
+                   WHERE type='table' AND name IN (
+                       'match_workflow','match_workflow_transitions',
+                       'event_participants'
+                   )"""
+            )
+        }
+        self.assertEqual(
+            workflow_tables,
+            {
+                "match_workflow",
+                "match_workflow_transitions",
+                "event_participants",
+            },
+        )
+        await db.execute(
+            "INSERT INTO tournaments(guild_id,name,mode,format,max_teams,best_of,status,created_by,created_at) "
+            "VALUES(1,'Position migration','5v5','round_robin',6,3,'draft',1,'now')"
+        )
+        tournament = await db.fetchone("SELECT id FROM tournaments WHERE name='Position migration'")
+        await db.execute(
+            "INSERT INTO teams(tournament_id,name,emoji) VALUES(?,'Test Team','⚽')",
+            (tournament["id"],),
+        )
+        team = await db.fetchone("SELECT id FROM teams WHERE name='Test Team'")
+        await db.execute(
+            "INSERT INTO roster_members(tournament_id,team_id,user_id,display_name,position,is_sub) "
+            "VALUES(?,?,?,?,?,0)",
+            (tournament["id"], team["id"], 10, "Legacy Forward", "Forward"),
+        )
+        await db.execute("DELETE FROM schema_migrations WHERE version=8")
+        await db._apply_versioned_migrations()
+        migrated = await db.fetchone("SELECT position FROM roster_members WHERE user_id=10")
+        self.assertEqual(migrated["position"], "Attacker")
         self.assertEqual((await db.fetchone("PRAGMA integrity_check"))[0], "ok")
         self.assertEqual(len(list((Path(self.temp.name) / "backups").glob("*.db"))), 1)
         await db.close()
@@ -85,6 +137,38 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         restored.close()
         self.assertEqual(value, "preserved")
         await db.close()
+
+    async def test_top25_queries_use_real_placement_ranking_keys(self):
+        source = (Path(__file__).parents[1] / "cogs" / "top25.py").read_text(encoding="utf-8")
+        self.assertNotIn("generated_at DESC,id", source)
+        self.assertNotIn("UPDATE placement_rankings SET rank_number=? WHERE id=?", source)
+
+    async def test_stat_image_render_quarantine_rules(self):
+        valid_pc = SimpleNamespace(
+            filename="pc.png", content_type="image/png", size=2_000_000,
+            width=1920, height=1080,
+        )
+        valid_phone = SimpleNamespace(
+            filename="phone.jpg", content_type="image/jpeg", size=4_000_000,
+            width=3024, height=4032,
+        )
+        corrupt = SimpleNamespace(
+            filename="broken.png", content_type="image/png", size=1200,
+            width=None, height=None,
+        )
+        unsupported = SimpleNamespace(
+            filename="phone.heic", content_type="image/heic", size=3_000_000,
+            width=3024, height=4032,
+        )
+        tiny = SimpleNamespace(
+            filename="thumbnail.jpg", content_type="image/jpeg", size=5000,
+            width=120, height=90,
+        )
+        self.assertIsNone(StatScannerCog.attachment_problem(valid_pc))
+        self.assertIsNone(StatScannerCog.attachment_problem(valid_phone))
+        self.assertIn("not rendered", StatScannerCog.attachment_problem(corrupt))
+        self.assertIn("unsupported", StatScannerCog.attachment_problem(unsupported))
+        self.assertIn("too small", StatScannerCog.attachment_problem(tiny))
 
     async def test_every_cog_loads_and_commands_register(self):
         bot = TestBot(self.db_path)

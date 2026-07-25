@@ -1,8 +1,22 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from functools import wraps
 
 import discord
+
+
+def serialized(lock_attribute: str):
+    """Run a sensitive interaction only once at a time in this bot process."""
+    def decorator(function):
+        @wraps(function)
+        async def guarded(self, *args, **kwargs):
+            async with getattr(self, lock_attribute):
+                return await function(self, *args, **kwargs)
+
+        return guarded
+
+    return decorator
 
 
 class AccessLevel(IntEnum):
