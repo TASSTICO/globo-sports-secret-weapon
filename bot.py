@@ -68,6 +68,14 @@ EXTENSIONS = [
     "cogs.event_calendar",
     "cogs.club_hub",
     "cogs.club_roles",
+    "cogs.voice_access",
+    "cogs.match_passports",
+    "cogs.event_poll",
+    "cogs.event_availability",
+    "cogs.event_os",
+    "cogs.staff_recruitment",
+    "cogs.server_layout",
+    "cogs.content_library",
 ]
 
 intents = discord.Intents.default()

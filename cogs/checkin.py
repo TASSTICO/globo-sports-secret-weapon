@@ -320,6 +320,13 @@ class CheckinCog(commands.Cog):
             ephemeral=True,
         )
 
+        onboarding = self.bot.get_cog("PlayerCardOnboardingCog")
+        if (
+            onboarding
+            and not await onboarding.require_competition_eligibility(interaction)
+        ):
+            return
+
         if not await self.is_eligible(
             tournament_id,
             interaction.user.id,

@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
+from competition_integrity import team_has_official_history
 
 
 class TeamCog(commands.Cog):
@@ -324,6 +325,16 @@ class TeamCog(commands.Cog):
             )
             return
 
+        if await team_has_official_history(
+            self.bot.db, tournament_id, team_id
+        ):
+            await interaction.followup.send(
+                "🔒 This team has official match evidence or statistics and "
+                "cannot be deleted. Keep the historical team and archive it "
+                "through the Commissioner workflow.",
+                ephemeral=True,
+            )
+            return
         roster_count = await self.bot.db.fetchone(
             """
             SELECT COUNT(*) AS total

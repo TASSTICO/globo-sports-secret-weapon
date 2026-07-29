@@ -70,6 +70,50 @@ class Ladder3v3SecurityTests(unittest.IsolatedAsyncioTestCase):
         )
         return challenge_id
 
+    async def make_archived_evidence_package(self, challenge_id: int) -> int:
+        now = utc_now()
+        package_id = await self.db.execute(
+            """INSERT INTO ladder_evidence_packages(
+               guild_id,challenge_id,revision,status,active,
+               challenger_score,defender_score,submitted_by,
+               source_channel_id,source_message_id,created_at,updated_at)
+               VALUES(?,?,1,'pending',1,2,0,?,?,?,?,?)""",
+            (
+                self.guild_id,
+                challenge_id,
+                1015,
+                5001,
+                6001,
+                now,
+                now,
+            ),
+        )
+        for game_number in (1, 2):
+            digest = f"{game_number:064x}"
+            await self.db.execute(
+                """INSERT INTO ladder_evidence_items(
+                   package_id,game_number,source_attachment_id,
+                   original_filename,source_url,content_hash,
+                   archive_channel_id,archive_message_id,archive_url,
+                   archive_hash,archived_at,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    package_id,
+                    game_number,
+                    7000 + game_number,
+                    f"game-{game_number}.png",
+                    f"https://cdn.example/game-{game_number}.png",
+                    digest,
+                    8001,
+                    9001,
+                    f"https://cdn.example/archive-game-{game_number}.png",
+                    digest,
+                    now,
+                    now,
+                ),
+            )
+        return package_id
+
     async def test_roster_overlap_and_other_active_challenge_are_blocked(self):
         first = await self.make_challenge()
         await self.db.replace_ladder_squad(
@@ -103,6 +147,7 @@ class Ladder3v3SecurityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_approval_is_exactly_once_and_atomic(self):
         challenge_id = await self.make_challenge(status="awaiting_review")
+        await self.make_archived_evidence_package(challenge_id)
         row, _movement, climbed = await self.db.apply_ladder_result(
             challenge_id=challenge_id,
             reviewer_id=9999,
@@ -156,6 +201,117 @@ class Ladder3v3SecurityTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(challenge["status"], "awaiting_review")
         self.assertEqual(rank["rank_number"], 15)
+
+    async def test_approved_result_reversal_restores_ranks_and_stats(self):
+        challenge_id = await self.make_challenge(status="awaiting_review")
+        await self.make_archived_evidence_package(challenge_id)
+        before_ranks = [
+            tuple(row)
+            for row in await self.db.fetchall(
+                """SELECT user_id,rank_number FROM placement_rankings
+                   WHERE tournament_id=? ORDER BY user_id""",
+                (self.tournament_id,),
+            )
+        ]
+        await self.db.apply_ladder_result(
+            challenge_id=challenge_id,
+            reviewer_id=9999,
+            review_note="Rehearsal approval",
+        )
+        await self.db.reverse_ladder_result(
+            challenge_id=challenge_id,
+            reviewer_id=9999,
+            reason="Rehearsal rollback",
+        )
+        after_ranks = [
+            tuple(row)
+            for row in await self.db.fetchall(
+                """SELECT user_id,rank_number FROM placement_rankings
+                   WHERE tournament_id=? ORDER BY user_id""",
+                (self.tournament_id,),
+            )
+        ]
+        self.assertEqual(after_ranks, before_ranks)
+        self.assertIsNone(
+            await self.db.fetchone(
+                """SELECT * FROM challenge_player_stats
+                   WHERE guild_id=? AND user_id IN (?,?)""",
+                (self.guild_id, 1015, 1012),
+            )
+        )
+        challenge = await self.db.fetchone(
+            "SELECT status FROM challenges WHERE id=?",
+            (challenge_id,),
+        )
+        self.assertEqual(challenge["status"], "void")
+        package = await self.db.fetchone(
+            """SELECT status,active FROM ladder_evidence_packages
+               WHERE challenge_id=?""",
+            (challenge_id,),
+        )
+        self.assertEqual(tuple(package), ("approved", 0))
+        reversal = await self.db.fetchone(
+            """SELECT reversed_at,reversal_reason FROM ladder_result_snapshots
+               WHERE challenge_id=?""",
+            (challenge_id,),
+        )
+        self.assertIsNotNone(reversal["reversed_at"])
+        self.assertEqual(reversal["reversal_reason"], "Rehearsal rollback")
+        with self.assertRaisesRegex(ValueError, "no reversible|already reversed"):
+            await self.db.reverse_ladder_result(
+                challenge_id=challenge_id,
+                reviewer_id=9999,
+                reason="Duplicate reversal",
+            )
+
+    async def test_availability_is_roster_bound_and_duplicate_safe(self):
+        challenge_id = await self.make_challenge()
+        await self.db.replace_ladder_squad(
+            challenge_id=challenge_id,
+            side="challenger",
+            captain_id=1015,
+            starter_ids=(1016, 1017),
+            substitute_id=None,
+            actor_id=1015,
+        )
+        await self.db.execute(
+            """INSERT INTO ladder_challenge_availability(
+                   challenge_id,user_id,option_index,available,updated_at
+               ) VALUES(?,?,?,?,?)""",
+            (challenge_id, 1015, 0, 1, utc_now()),
+        )
+        with self.assertRaises(Exception):
+            await self.db.execute(
+                """INSERT INTO ladder_challenge_availability(
+                       challenge_id,user_id,option_index,available,updated_at
+                   ) VALUES(?,?,?,?,?)""",
+                (challenge_id, 1015, 0, 1, utc_now()),
+            )
+        with self.assertRaises(Exception):
+            await self.db.execute(
+                """INSERT INTO ladder_challenge_availability(
+                       challenge_id,user_id,option_index,available,updated_at
+                   ) VALUES(?,?,?,?,?)""",
+                (challenge_id, 999999, 1, 1, utc_now()),
+            )
+        saved = await self.db.fetchall(
+            """SELECT option_index FROM ladder_challenge_availability
+               WHERE challenge_id=? AND user_id=?""",
+            (challenge_id, 1015),
+        )
+        self.assertEqual([row["option_index"] for row in saved], [0])
+
+    async def test_availability_migration_is_recorded(self):
+        migration = await self.db.fetchone(
+            """SELECT name FROM schema_migrations WHERE version=24"""
+        )
+        self.assertIsNotNone(migration)
+        self.assertEqual(migration["name"], "ladder_availability_heatmap")
+        reversal = await self.db.fetchone(
+            """SELECT name FROM schema_migrations WHERE version=40"""
+        )
+        self.assertIsNotNone(reversal)
+        self.assertEqual(reversal["name"], "reversible_ladder_results")
 
 
 if __name__ == "__main__":

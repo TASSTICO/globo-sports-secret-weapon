@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 from zoneinfo import ZoneInfo
 
@@ -18,6 +18,8 @@ CLUBHOUSE_CHANNEL_ID = channel_id("clubhouse")
 STAFF_LOG_CHANNEL_ID = channel_id("staff_feed")
 ROLE_NAME = "⚽ Group Up Ping"
 EASTERN = ZoneInfo("America/New_York")
+DISCORD_BULK_DELETE_WINDOW = timedelta(days=13, hours=23)
+MAX_CLEANUP_MESSAGES = 500
 
 
 class GroupUpView(discord.ui.View):
@@ -89,8 +91,9 @@ class ChannelCleanupConfirmView(discord.ui.View):
         await interaction.edit_original_response(view=self)
         await interaction.followup.send(
             f"🧹 Cleanup started in {self.channel.mention}. Pinned messages are "
-            "protected. Older history can take several minutes because Discord "
-            "deletes it one message at a time.",
+            f"protected. Up to {MAX_CLEANUP_MESSAGES} recent messages will be "
+            "removed safely; older messages are left alone to prevent Discord "
+            "rate-limit flooding.",
             ephemeral=True,
         )
         self.cog.start_manual_cleanup(
@@ -283,8 +286,10 @@ class GroupUpCog(commands.Cog):
         def removable(message: discord.Message) -> bool:
             return not message.pinned and message.id != panel_id
 
+        cutoff = discord.utils.utcnow() - DISCORD_BULK_DELETE_WINDOW
         deleted = await channel.purge(
-            limit=None,
+            limit=MAX_CLEANUP_MESSAGES,
+            after=cutoff,
             check=removable,
             bulk=True,
             reason="Scheduled nightly Group Up channel cleanup",
@@ -303,8 +308,10 @@ class GroupUpCog(commands.Cog):
         channel: discord.TextChannel,
         actor_id: int,
     ) -> int:
+        cutoff = discord.utils.utcnow() - DISCORD_BULK_DELETE_WINDOW
         deleted = await channel.purge(
-            limit=None,
+            limit=MAX_CLEANUP_MESSAGES,
+            after=cutoff,
             check=lambda message: not message.pinned,
             bulk=True,
             reason=f"Staff-requested channel cleanup by {actor_id}",
@@ -402,35 +409,6 @@ class GroupUpCog(commands.Cog):
                 except (discord.Forbidden, discord.HTTPException):
                     logging.exception("Nightly Group Up channel cleanup failed.")
 
-        if now.weekday() == 6:
-            clubhouse_key = "clubhouse_cleanup_last_date"
-            if await self.bot.db.get_setting(guild.id, clubhouse_key) != today:
-                clubhouse = guild.get_channel(CLUBHOUSE_CHANNEL_ID)
-                if not isinstance(clubhouse, discord.TextChannel):
-                    logging.error(
-                        "Weekly Clubhouse cleanup cannot find channel %s.",
-                        CLUBHOUSE_CHANNEL_ID,
-                    )
-                else:
-                    try:
-                        deleted = await clubhouse.purge(
-                            limit=None,
-                            check=lambda message: not message.pinned,
-                            bulk=True,
-                            reason="Scheduled Sunday Clubhouse cleanup",
-                        )
-                        await self.bot.db.audit(
-                            guild.id,
-                            self.bot.user.id if self.bot.user else 0,
-                            "automation.clubhouse_sunday_cleanup",
-                            f"channel_id={clubhouse.id}; deleted={len(deleted)}",
-                        )
-                        await self.bot.db.set_setting(
-                            guild.id, clubhouse_key, today
-                        )
-                    except (discord.Forbidden, discord.HTTPException):
-                        logging.exception("Weekly Clubhouse cleanup failed.")
-
     @midnight_cleanup.before_loop
     async def before_midnight_cleanup(self) -> None:
         await self.bot.wait_until_ready()
@@ -481,8 +459,10 @@ class GroupUpCog(commands.Cog):
         embed = discord.Embed(
             title="⚠️ Confirm Channel Cleanup",
             description=(
-                f"Clean **all unpinned messages** from {channel.mention}?\n\n"
-                "Pinned messages will remain. This cannot be undone."
+                f"Clean up to **{MAX_CLEANUP_MESSAGES} recent unpinned "
+                f"messages** from {channel.mention}?\n\n"
+                "Pinned messages and messages older than Discord's bulk-delete "
+                "window will remain. This cannot be undone."
             ),
             color=discord.Color.red(),
         )

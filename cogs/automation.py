@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 import hashlib
 import logging
@@ -8,18 +9,33 @@ from zoneinfo import ZoneInfo
 import discord
 from discord.ext import commands, tasks
 
+from competition_operations import CompetitionOperations
 from database import utc_now
 from server_architecture import GLOBO_GUILD_ID, channel_id
 
 
 STAFF_FEED_CHANNEL_ID = channel_id("staff_feed")
 MATCH_RESULTS_CHANNEL_ID = channel_id("submit_results")
+GROUP_UP_CHANNEL_ID = channel_id("group_up")
 LIVE_MATCH_CHECKLIST_CHANNEL_ID = channel_id("live_match_center")
 COMMISSIONER_REVIEW_CHANNEL_ID = channel_id("commissioner_review")
 CAPTAIN_ROLE_REMOVAL_AT = datetime(
     2026, 7, 25, 1, 0, tzinfo=ZoneInfo("America/New_York")
 )
 CAPTAIN_ROLE_REMOVAL_KEY = "captain_role_removed_2026_07_25"
+TANKOHH_STREAM_ANNOUNCEMENT_AT = datetime(
+    2026, 7, 26, 19, 50, tzinfo=ZoneInfo("America/New_York")
+)
+TANKOHH_STREAM_ANNOUNCEMENT_KEY = "tankohh_stream_announced_2026_07_26"
+TANKOHH_STREAM_URL = "https://www.twitch.tv/ml_carsoccer"
+STAFF_RECRUITMENT_DM_CAMPAIGN = "staff_recruitment_verified_cardholders_2026_07"
+STAFF_RECRUITMENT_DM_COMPLETE_KEY = (
+    "staff_recruitment_verified_cardholders_2026_07_complete"
+)
+STAFF_RECRUITMENT_MESSAGE_URL = (
+    "https://discord.com/channels/1513600555690234030/"
+    "1513600556134961375/1530722186522918953"
+)
 
 
 def evaluate_workflow_gates(
@@ -86,6 +102,12 @@ class AutomationCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._reconcile_locks: dict[int, asyncio.Lock] = {}
+        group_up = bot.get_cog("GroupUpCog")
+        if group_up:
+            # The legacy task also purged Clubhouse on Sundays. Replace it
+            # with the Group-Up-only cleanup below.
+            group_up.midnight_cleanup.cancel()
         self.lifecycle_monitor.start()
 
     def cog_unload(self) -> None:
@@ -102,6 +124,37 @@ class AutomationCog(commands.Cog):
             return
         for row in rows:
             await replacement._release_offer(row["id"], "expired")
+
+    async def clean_group_up_only(self) -> None:
+        """Preserve nightly Group Up cleanup without ever touching Clubhouse."""
+        now = datetime.now(ZoneInfo("America/New_York"))
+        if now.hour != 0:
+            return
+        today = now.date().isoformat()
+        key = "group_up_cleanup_last_date"
+        if await self.bot.db.get_setting(GLOBO_GUILD_ID, key) == today:
+            return
+        guild = self.bot.get_guild(GLOBO_GUILD_ID)
+        group_up = self.bot.get_cog("GroupUpCog")
+        if guild is None or group_up is None:
+            return
+        configured = await self.bot.db.get_setting(
+            GLOBO_GUILD_ID, "group_up_channel_id"
+        )
+        destination_id = int(configured) if configured else GROUP_UP_CHANNEL_ID
+        channel = guild.get_channel(destination_id)
+        if not isinstance(channel, discord.TextChannel):
+            logging.error(
+                "Nightly Group Up cleanup cannot find channel %s.",
+                destination_id,
+            )
+            return
+        try:
+            await group_up.clean_channel(guild, channel)
+        except (discord.Forbidden, discord.HTTPException):
+            logging.exception("Nightly Group Up channel cleanup failed.")
+            return
+        await self.bot.db.set_setting(GLOBO_GUILD_ID, key, today)
 
     async def remove_expired_captain_assignments(self) -> None:
         """Remove Captain from members once, while preserving the Discord role."""
@@ -165,7 +218,221 @@ class AutomationCog(commands.Cog):
                 )
             )
 
+    async def announce_tankohh_stream(self) -> None:
+        """Publish tonight's broadcaster spotlight once at 7:50 PM Eastern."""
+        if (
+            datetime.now(ZoneInfo("America/New_York"))
+            < TANKOHH_STREAM_ANNOUNCEMENT_AT
+        ):
+            return
+        if await self.bot.db.get_setting(
+            GLOBO_GUILD_ID, TANKOHH_STREAM_ANNOUNCEMENT_KEY
+        ) == "completed":
+            return
+        guild = self.bot.get_guild(GLOBO_GUILD_ID)
+        if guild is None:
+            return
+        channel = guild.get_channel(channel_id("announcements"))
+        if not isinstance(channel, discord.TextChannel):
+            return
+        tankohh = discord.utils.find(
+            lambda member: (
+                member.name.casefold() == "tankohh"
+                or member.display_name.casefold() == "tankohh"
+            ),
+            guild.members,
+        )
+        mention = tankohh.mention if tankohh else "**@tankohh**"
+        embed = discord.Embed(
+            title="📡 GLOBO SPORTS — BROADCASTER SPOTLIGHT",
+            description=(
+                f"🏎️⚽ Our club broadcaster {mention} is competing tonight "
+                "for the **#1 seed in Rocket League!**\n\n"
+                "Come through, show your support, and represent Globo Sports "
+                "in the stream."
+            ),
+            color=discord.Color.from_rgb(145, 70, 255),
+            url=TANKOHH_STREAM_URL,
+        )
+        embed.add_field(
+            name="🕗 GOING LIVE",
+            value="<t:1785110400:F>\n<t:1785110400:R>",
+            inline=True,
+        )
+        embed.add_field(
+            name="🏆 MATCH STAKES",
+            value="Rocket League · **#1 Seed**",
+            inline=True,
+        )
+        embed.set_footer(
+            text="Globo Sports • Support the club • Support our people"
+        )
+        view = discord.ui.View(timeout=None)
+        view.add_item(
+            discord.ui.Button(
+                label="Watch Live on Twitch",
+                emoji="🔴",
+                style=discord.ButtonStyle.link,
+                url=TANKOHH_STREAM_URL,
+            )
+        )
+        try:
+            await channel.send(
+                content=mention,
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions(
+                    users=True, roles=False, everyone=False
+                ),
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logging.exception("Tankohh stream announcement could not be sent.")
+            return
+        await self.bot.db.set_setting(
+            GLOBO_GUILD_ID, TANKOHH_STREAM_ANNOUNCEMENT_KEY, "completed"
+        )
+        await self.bot.db.audit(
+            GLOBO_GUILD_ID,
+            self.bot.user.id if self.bot.user else 0,
+            "automation.stream_announcement",
+            "Tankohh Rocket League #1 seed stream announced.",
+        )
+
+    async def deliver_staff_recruitment_dms(self) -> None:
+        """Send the approved opportunity once to verified Cardholders."""
+        if await self.bot.db.get_setting(
+            GLOBO_GUILD_ID, STAFF_RECRUITMENT_DM_COMPLETE_KEY
+        ) == "completed":
+            return
+        guild = self.bot.get_guild(GLOBO_GUILD_ID)
+        if guild is None:
+            return
+        eligible = []
+        for member in guild.members:
+            if member.bot:
+                continue
+            role_names = {role.name.casefold() for role in member.roles}
+            is_verified = any(
+                "verified player" in name for name in role_names
+            )
+            is_cardholder = any("cardholder" in name for name in role_names)
+            if is_verified and is_cardholder:
+                eligible.append(member)
+                await self.bot.db.execute(
+                    """INSERT OR IGNORE INTO member_broadcast_deliveries(
+                       campaign_key,guild_id,user_id,status,updated_at)
+                       VALUES(?,?,?,'pending',?)""",
+                    (
+                        STAFF_RECRUITMENT_DM_CAMPAIGN,
+                        GLOBO_GUILD_ID,
+                        member.id,
+                        utc_now(),
+                    ),
+                )
+        members = {member.id: member for member in eligible}
+        queue = await self.bot.db.fetchall(
+            """SELECT * FROM member_broadcast_deliveries
+               WHERE campaign_key=? AND guild_id=?
+                 AND status IN ('pending','failed') AND attempts<3
+               ORDER BY attempts,user_id LIMIT 8""",
+            (STAFF_RECRUITMENT_DM_CAMPAIGN, GLOBO_GUILD_ID),
+        )
+        embed = discord.Embed(
+            title="⚽ Help Build the Future of Globo Sports",
+            description=(
+                "Globo Sports is inviting trusted verified Cardholders to "
+                "apply for our event-support team.\n\n"
+                "🤝 **Matchday Assistant**\n"
+                "📊 **Stats Verification**\n"
+                "📣 **Promotion Team**\n\n"
+                "Open the official announcement below for responsibilities, "
+                "safety boundaries, and the private application process."
+            ),
+            color=discord.Color.from_rgb(88, 101, 242),
+            url=STAFF_RECRUITMENT_MESSAGE_URL,
+        )
+        embed.set_footer(
+            text="Globo Sports • Optional opportunity • No moderation power granted"
+        )
+        for delivery in queue:
+            member = members.get(delivery["user_id"])
+            if member is None:
+                await self.bot.db.execute(
+                    """UPDATE member_broadcast_deliveries
+                       SET status='skipped',last_error='No longer eligible',
+                           updated_at=? WHERE campaign_key=? AND guild_id=?
+                           AND user_id=?""",
+                    (
+                        utc_now(), STAFF_RECRUITMENT_DM_CAMPAIGN,
+                        GLOBO_GUILD_ID, delivery["user_id"],
+                    ),
+                )
+                continue
+            view = discord.ui.View(timeout=None)
+            view.add_item(
+                discord.ui.Button(
+                    label="View Opportunity & Apply",
+                    emoji="🤝",
+                    style=discord.ButtonStyle.link,
+                    url=STAFF_RECRUITMENT_MESSAGE_URL,
+                )
+            )
+            try:
+                await member.send(embed=embed, view=view)
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                await self.bot.db.execute(
+                    """UPDATE member_broadcast_deliveries
+                       SET status='failed',attempts=attempts+1,last_error=?,
+                           updated_at=? WHERE campaign_key=? AND guild_id=?
+                           AND user_id=?""",
+                    (
+                        f"{type(exc).__name__}: {exc}"[:500], utc_now(),
+                        STAFF_RECRUITMENT_DM_CAMPAIGN, GLOBO_GUILD_ID,
+                        member.id,
+                    ),
+                )
+            else:
+                await self.bot.db.execute(
+                    """UPDATE member_broadcast_deliveries
+                       SET status='sent',attempts=attempts+1,last_error=NULL,
+                           sent_at=?,updated_at=? WHERE campaign_key=?
+                           AND guild_id=? AND user_id=?""",
+                    (
+                        utc_now(), utc_now(), STAFF_RECRUITMENT_DM_CAMPAIGN,
+                        GLOBO_GUILD_ID, member.id,
+                    ),
+                )
+            await asyncio.sleep(0.35)
+        remaining = await self.bot.db.fetchone(
+            """SELECT COUNT(*) total FROM member_broadcast_deliveries
+               WHERE campaign_key=? AND guild_id=?
+                 AND status IN ('pending','failed') AND attempts<3""",
+            (STAFF_RECRUITMENT_DM_CAMPAIGN, GLOBO_GUILD_ID),
+        )
+        if remaining and remaining["total"] == 0:
+            await self.bot.db.set_setting(
+                GLOBO_GUILD_ID,
+                STAFF_RECRUITMENT_DM_COMPLETE_KEY,
+                "completed",
+            )
+            sent = await self.bot.db.fetchone(
+                """SELECT COUNT(*) total FROM member_broadcast_deliveries
+                   WHERE campaign_key=? AND guild_id=? AND status='sent'""",
+                (STAFF_RECRUITMENT_DM_CAMPAIGN, GLOBO_GUILD_ID),
+            )
+            await self.bot.db.audit(
+                GLOBO_GUILD_ID,
+                self.bot.user.id if self.bot.user else 0,
+                "automation.member_broadcast",
+                f"campaign={STAFF_RECRUITMENT_DM_CAMPAIGN}; sent={sent['total']}",
+            )
     async def tournament_ready(self, tournament_id: int) -> tuple[bool, str]:
+        event = await self.bot.db.fetchone(
+            "SELECT guild_id FROM tournaments WHERE id=?",
+            (tournament_id,),
+        )
+        if not event:
+            return False, "Tournament not found."
         match_counts = await self.bot.db.fetchone(
             """SELECT COUNT(*) total,
                       SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) completed
@@ -233,6 +500,14 @@ class AutomationCog(commands.Cog):
                 f"incomplete evidence packages: {incomplete_evidence}; "
                 f"disputes: {disputes}"
             )
+        blockers = await CompetitionOperations(
+            self.bot.db
+        ).finalization_blockers(
+            guild_id=int(event["guild_id"]),
+            tournament_id=tournament_id,
+        )
+        if blockers:
+            return False, "Release gate blocked: " + " ".join(blockers)
         return True, "All match results are staff approved."
 
     async def sync_match_workflow(self, event, row) -> dict[str, object]:
@@ -250,8 +525,12 @@ class AutomationCog(commands.Cog):
         required = (
             (row["team1_score"] or 0) + (row["team2_score"] or 0)
             if result_done
-            else min(2, row["best_of"] or 3)
+            else ((row["best_of"] or 3) // 2 + 1)
         )
+        starters_per_team = {"1v1": 1, "3v3": 3, "5v5": 5}.get(
+            str(event["mode"]).lower(), 5
+        )
+        expected_players = starters_per_team * 2
         finalized = await self.bot.db.fetchone(
             """SELECT 1 FROM automation_state
                WHERE tournament_id=? AND action='event_finalized'""",
@@ -304,7 +583,7 @@ class AutomationCog(commands.Cog):
                    END""",
             (
                 row["id"], event["guild_id"], event["id"], state, public_state,
-                required, received, 10, linked,
+                required, received, expected_players, linked,
                 "approved" if result_done else "pending",
                 "approved" if stats_done else "pending",
                 reason, actor_id, utc_now(),
@@ -386,7 +665,7 @@ class AutomationCog(commands.Cog):
             )
 
     async def refresh_approval_checklist(self, event) -> None:
-        """Maintain one public board and one actionable commissioner checklist."""
+        """Maintain the actionable private Commissioner checklist."""
         rows = await self.bot.db.fetchall(
             """SELECT m.id,m.team1_score,m.team2_score,m.status,m.best_of,
                       a.name team1_name,b.name team2_name,
@@ -691,56 +970,205 @@ class AutomationCog(commands.Cog):
                 guild_id, commissioner_hash_key, commissioner_digest
             )
 
-        configured = await self.bot.db.get_setting(
-            guild_id, "approval_checklist_channel_id"
+    async def _tournament_revision(self, tournament_id: int) -> str:
+        """Return a stable digest of official inputs that drive public views."""
+        rows = await self.bot.db.fetchall(
+            """SELECT 'match' kind,id,
+                      COALESCE(status,'') state,
+                      COALESCE(team1_score,-1) a,
+                      COALESCE(team2_score,-1) b
+               FROM matches WHERE tournament_id=?
+               UNION ALL
+               SELECT 'batch',id,COALESCE(status,''),COALESCE(match_id,-1),0
+               FROM stat_scan_batches WHERE tournament_id=?
+               UNION ALL
+               SELECT 'evidence',id,COALESCE(state,''),
+                      COALESCE(match_id,-1),COALESCE(archive_message_id,-1)
+               FROM competition_evidence WHERE tournament_id=?
+               ORDER BY kind,id""",
+            (tournament_id, tournament_id, tournament_id),
         )
-        channel = self.bot.get_channel(
-            int(configured) if configured else LIVE_MATCH_CHECKLIST_CHANNEL_ID
+        material = "|".join(
+            f"{row['kind']}:{row['id']}:{row['state']}:{row['a']}:{row['b']}"
+            for row in rows
         )
-        if channel is None:
-            return
-        digest = hashlib.sha256(
-            repr(
-                [
-                    (r["id"], r["status"], r["team1_score"], r["team2_score"],
-                     r["approved_results"], r["pending_results"],
-                     r["approved_stats"], r["pending_stats"], r["rejected_stats"],
-                     workflows[r["id"]]["state"],
-                     workflows[r["id"]]["public_state"],
-                     workflows[r["id"]]["received"],
-                     workflows[r["id"]]["required"])
-                    for r in rows
-                ]
-            ).encode()
-        ).hexdigest()
-        hash_key = f"approval_checklist_hash_{event['id']}"
-        if await self.bot.db.get_setting(guild_id, hash_key) == digest:
-            return
-        message_key = f"approval_checklist_message_id_{event['id']}"
-        message_id = await self.bot.db.get_setting(guild_id, message_key)
-        message = None
-        if message_id:
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+    async def reconcile_tournament(
+        self,
+        tournament_id: int,
+        *,
+        cause: str = "approval",
+        force: bool = False,
+    ) -> bool:
+        """Refresh every safe derived view once for the current official inputs.
+
+        The evidence/stat ledgers remain authoritative. This method only
+        refreshes projections and existing Discord panels; it never awards
+        trophies, finalizes an event, or sends completion announcements.
+        """
+        async with self._reconcile_locks.setdefault(
+            tournament_id, asyncio.Lock()
+        ):
+            event = await self.bot.db.fetchone(
+                "SELECT * FROM tournaments WHERE id=?", (tournament_id,)
+            )
+            if event is None:
+                return False
+            revision = await self._tournament_revision(tournament_id)
+            revision_key = f"tournament_reconcile_revision_{tournament_id}"
+            if (
+                not force
+                and await self.bot.db.get_setting(event["guild_id"], revision_key)
+                == revision
+            ):
+                return False
+
+            await self.refresh_approval_checklist(event)
+
+            live = self.bot.get_cog("LiveCenterCog")
+            guild = self.bot.get_guild(event["guild_id"])
+            if live and guild:
+                configured = await self.bot.db.get_setting(
+                    event["guild_id"], "live_center_channel_id"
+                )
+                target = (
+                    guild.get_channel(int(configured))
+                    if configured and configured.isdigit()
+                    else guild.get_channel(LIVE_MATCH_CHECKLIST_CHANNEL_ID)
+                )
+                if isinstance(target, discord.TextChannel):
+                    await live.publish_or_refresh(tournament_id, target)
+
+            ladder = self.bot.get_cog("Top25Cog")
+            has_placement = await self.bot.db.fetchone(
+                """SELECT 1 FROM placement_rankings
+                   WHERE tournament_id=? LIMIT 1""",
+                (tournament_id,),
+            )
+            if ladder and has_placement:
+                await ladder.refresh_ladder_board(event["guild_id"])
+
+            await self.bot.db.set_setting(
+                event["guild_id"], revision_key, revision
+            )
+            await self.bot.db.audit(
+                event["guild_id"],
+                self.bot.user.id if self.bot.user else 0,
+                "automation.tournament_reconciled",
+                f"event={tournament_id};cause={cause};revision={revision[:12]}",
+            )
+            return True
+
+    async def clean_live_center_passports(self) -> int:
+        """Remove only registered operational posts from the public live board."""
+        rows = await self.bot.db.fetchall(
+            """SELECT guild_id,match_id,channel_id,message_id
+               FROM match_passports
+               WHERE channel_id=? AND message_id IS NOT NULL""",
+            (LIVE_MATCH_CHECKLIST_CHANNEL_ID,),
+        )
+        removed = 0
+        for row in rows:
+            channel = self.bot.get_channel(int(row["channel_id"]))
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(
+                        int(row["channel_id"])
+                    )
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    channel = None
+            if isinstance(channel, discord.TextChannel):
+                try:
+                    message = await channel.fetch_message(int(row["message_id"]))
+                    if self.bot.user and message.author.id == self.bot.user.id:
+                        await message.delete()
+                        removed += 1
+                except discord.NotFound:
+                    pass
+                except (discord.Forbidden, discord.HTTPException):
+                    continue
+            await self.bot.db.execute(
+                """UPDATE match_passports
+                   SET channel_id=NULL,message_id=NULL,updated_at=?
+                   WHERE guild_id=? AND match_id=? AND channel_id=?
+                     AND message_id=?""",
+                (
+                    utc_now(),
+                    row["guild_id"],
+                    row["match_id"],
+                    row["channel_id"],
+                    row["message_id"],
+                ),
+            )
+        events = await self.bot.db.fetchall(
+            "SELECT id,guild_id FROM tournaments"
+        )
+        live_channel = self.bot.get_channel(LIVE_MATCH_CHECKLIST_CHANNEL_ID)
+        if live_channel is None:
             try:
-                message = await channel.fetch_message(int(message_id))
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                message = None
-        if message is None:
-            message = await channel.send(embed=embed)
-            try:
-                await message.pin(reason="Permanent tournament approval checklist")
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-            await self.bot.db.set_setting(guild_id, message_key, str(message.id))
-        else:
-            await message.edit(embed=embed)
-        await self.bot.db.set_setting(guild_id, hash_key, digest)
+                live_channel = await self.bot.fetch_channel(
+                    LIVE_MATCH_CHECKLIST_CHANNEL_ID
+                )
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                live_channel = None
+        if isinstance(live_channel, discord.TextChannel):
+            for event in events:
+                key = f"approval_checklist_message_id_{event['id']}"
+                message_id = await self.bot.db.get_setting(
+                    event["guild_id"],
+                    key,
+                )
+                if not message_id or not message_id.isdigit():
+                    continue
+                try:
+                    message = await live_channel.fetch_message(int(message_id))
+                    if self.bot.user and message.author.id == self.bot.user.id:
+                        await message.delete()
+                        removed += 1
+                except discord.NotFound:
+                    pass
+                except (discord.Forbidden, discord.HTTPException):
+                    continue
+                await self.bot.db.set_setting(event["guild_id"], key, "0")
+                await self.bot.db.set_setting(
+                    event["guild_id"],
+                    f"approval_checklist_hash_{event['id']}",
+                    "",
+                )
+                await self.bot.db.set_setting(
+                    event["guild_id"],
+                    "approval_checklist_channel_id",
+                    str(COMMISSIONER_REVIEW_CHANNEL_ID),
+                )
+        if removed:
+            guild_ids = sorted({int(row["guild_id"]) for row in rows})
+            for guild_id in guild_ids:
+                await self.bot.db.audit(
+                    guild_id,
+                    self.bot.user.id if self.bot.user else 0,
+                    "automation.live_center_passports_removed",
+                    f"removed={removed};channel={LIVE_MATCH_CHECKLIST_CHANNEL_ID}",
+                )
+        return removed
 
     async def refresh_tournament_checklist(self, tournament_id: int) -> None:
         event = await self.bot.db.fetchone(
             "SELECT * FROM tournaments WHERE id=?", (tournament_id,)
         )
         if event:
-            await self.refresh_approval_checklist(event)
+            await self.reconcile_tournament(
+                tournament_id,
+                cause="approval_refresh",
+            )
 
     async def request_missing_screenshots(self, event) -> None:
         if not await self.bot.db.get_setting(
@@ -814,8 +1242,13 @@ class AutomationCog(commands.Cog):
             ("🥈", "Runner-Up", discord.Color.light_grey()),
             ("🥉", "Third Place", discord.Color.from_rgb(205, 127, 50)),
         )
+        if not standings:
+            raise RuntimeError("No completed team standings are available.")
         summary: list[str] = []
-        for place, (emoji, title, color) in enumerate(podium, 1):
+        for place, (emoji, title, color) in enumerate(
+            podium[:len(standings)],
+            1,
+        ):
             team = standings[place - 1]["team"]
             role_name = f"{emoji} {event['name']} • {title}"[:100]
             role = discord.utils.get(guild.roles, name=role_name)
@@ -869,6 +1302,45 @@ class AutomationCog(commands.Cog):
         )
         return summary
 
+    async def podium_summary(self, event) -> list[str]:
+        trophy = self.bot.get_cog("TrophyCog")
+        if not trophy:
+            raise RuntimeError("TrophyCog is unavailable")
+        standings, _ = await trophy.podium_standings(event["id"])
+        labels = (
+            ("🏆", "Top 25 Champions"),
+            ("🥈", "Runner-Up"),
+            ("🥉", "Third Place"),
+        )
+        if not standings:
+            raise RuntimeError("No completed team standings are available.")
+        return [
+            f"{emoji} **{standings[index]['team']['name']}** — {title}"
+            for index, (emoji, title) in enumerate(labels[:len(standings)])
+        ]
+
+    async def _stage_done(self, tournament_id: int, action: str) -> bool:
+        return bool(
+            await self.bot.db.fetchone(
+                """SELECT 1 FROM automation_state
+                   WHERE tournament_id=? AND action=?""",
+                (tournament_id, action),
+            )
+        )
+
+    async def _mark_stage(
+        self,
+        tournament_id: int,
+        action: str,
+        details: str = "",
+    ) -> None:
+        await self.bot.db.execute(
+            """INSERT OR IGNORE INTO automation_state(
+               tournament_id,action,executed_at,details)
+               VALUES(?,?,?,?)""",
+            (tournament_id, action, utc_now(), details[:2000]),
+        )
+
     async def announce_completion(self, guild_id: int, event, summary: list[str]) -> None:
         destinations = {STAFF_FEED_CHANNEL_ID}
         for setting in ("automation_channel_id", "announcements_channel_id"):
@@ -896,62 +1368,170 @@ class AutomationCog(commands.Cog):
         )
         embed.set_footer(text="Globo Sports • Safe automation after staff approval")
         for channel_id in destinations:
+            action = f"completion_announced_channel_{channel_id}"
+            if await self._stage_done(event["id"], action):
+                continue
             channel = self.bot.get_channel(channel_id)
-            if channel:
-                await channel.send(embed=embed)
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(channel_id)
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ) as exc:
+                    raise RuntimeError(
+                        f"Completion channel {channel_id} is unavailable."
+                    ) from exc
+            message = await channel.send(embed=embed)
+            await self._mark_stage(
+                event["id"],
+                action,
+                f"message_id={message.id}",
+            )
 
     async def finalize_event(self, event) -> tuple[bool, str]:
-        action = await self.bot.db.fetchone(
-            "SELECT 1 FROM automation_state WHERE tournament_id=? AND action=?",
-            (event["id"], "event_finalized"),
-        )
-        if action:
+        if await self._stage_done(event["id"], "publication_complete"):
             return False, "Already finalized."
+        if await self._stage_done(event["id"], "event_finalized"):
+            await self.reconcile_tournament(
+                event["id"],
+                cause="publication_recovery",
+                force=True,
+            )
+            await self._mark_stage(
+                event["id"],
+                "publication_complete",
+                "Recovered final projections after restart.",
+            )
+            return True, "Official publication recovered after restart."
         ready, reason = await self.tournament_ready(event["id"])
         if not ready:
             return False, reason
         stats = self.bot.get_cog("StatsCog")
         if not stats:
             return False, "StatsCog is unavailable."
-        generated, reason = await stats.generate_placement_automatically(event["id"])
-        if not generated:
-            await self.bot.db.execute(
-                "UPDATE tournaments SET status='review' WHERE id=?", (event["id"],)
+        if not await self._stage_done(event["id"], "publication_placement"):
+            generated, reason = await stats.generate_placement_automatically(
+                event["id"]
             )
-            return False, reason
+            if not generated:
+                await self.bot.db.execute(
+                    "UPDATE tournaments SET status='review' WHERE id=?",
+                    (event["id"],),
+                )
+                return False, reason
+            await self._mark_stage(
+                event["id"],
+                "publication_placement",
+                reason,
+            )
         guild = self.bot.get_guild(event["guild_id"])
         if not guild:
             return False, "Guild is unavailable."
         actor_id = self.bot.user.id if self.bot.user else event["created_by"]
-        summary = await self.award_podium(guild, event, actor_id)
+        if not await self._stage_done(event["id"], "publication_podium"):
+            summary = await self.award_podium(guild, event, actor_id)
+            await self._mark_stage(
+                event["id"],
+                "publication_podium",
+                "\n".join(summary),
+            )
+        else:
+            summary = await self.podium_summary(event)
+        if not await self._stage_done(event["id"], "publication_library"):
+            content_library = self.bot.get_cog("ContentLibraryCog")
+            if not content_library:
+                raise RuntimeError("ContentLibraryCog is unavailable.")
+            thread = await content_library.refresh_performance_forum(
+                guild,
+                event["id"],
+                actor_id,
+            )
+            if thread is None:
+                raise RuntimeError(
+                    "Player Performance forum could not be refreshed."
+                )
+            await self._mark_stage(
+                event["id"],
+                "publication_library",
+                f"thread_id={thread.id}",
+            )
+        if not await self._stage_done(event["id"], "publication_backup"):
+            destination = await self.bot.db.backup(
+                reason=f"event-{event['id']}-completed"
+            )
+            await self._mark_stage(
+                event["id"],
+                "publication_backup",
+                str(destination),
+            )
+        if not await self._stage_done(event["id"], "publication_ladder"):
+            ladder = self.bot.get_cog("Top25Cog")
+            if not ladder:
+                raise RuntimeError("Top25Cog is unavailable.")
+            await ladder.refresh_ladder_board(event["guild_id"])
+            await self._mark_stage(event["id"], "publication_ladder")
         await self.bot.db.execute(
             "UPDATE tournaments SET status='completed' WHERE id=?", (event["id"],)
         )
-        await self.bot.db.execute(
-            """INSERT OR IGNORE INTO automation_state(
-               tournament_id,action,executed_at) VALUES(?,?,?)""",
-            (event["id"], "event_finalized", utc_now()),
-        )
-        performance_channel = guild.get_channel(1530475606867836938)
-        if isinstance(performance_channel, discord.TextChannel):
-            await stats.publish_performance_leaderboard(
-                guild,
-                event["id"],
-                performance_channel,
-            )
-        await self.bot.db.backup(reason=f"event-{event['id']}-completed")
-        ladder = self.bot.get_cog("Top25Cog")
-        if ladder:
-            await ladder.refresh_ladder_board(event["guild_id"])
         await self.announce_completion(event["guild_id"], event, summary)
+        commissioner = self.bot.get_cog("CommissionerCog")
+        if not await self._stage_done(event["id"], "publication_results_reset"):
+            if not commissioner:
+                raise RuntimeError("CommissionerCog is unavailable.")
+            reset = await commissioner.prepare_results_channel(
+                event["guild_id"],
+                actor_id=actor_id,
+                apply=True,
+            )
+            if reset.get("blocked"):
+                raise RuntimeError("Results-channel reset is still blocked.")
+            await self._mark_stage(
+                event["id"],
+                "publication_results_reset",
+                str(reset),
+            )
+        await self._mark_stage(event["id"], "event_finalized")
+        await self.reconcile_tournament(
+            event["id"],
+            cause="official_publication",
+            force=True,
+        )
+        await self._mark_stage(event["id"], "publication_complete")
         return True, "Event automatically finalized."
 
     async def run_once(self) -> None:
+        await self.clean_live_center_passports()
+        commissioner = self.bot.get_cog("CommissionerCog")
+        if commissioner and self.bot.user:
+            for guild in self.bot.guilds:
+                try:
+                    await commissioner.relocate_results_boards(
+                        guild.id,
+                        actor_id=self.bot.user.id,
+                    )
+                except Exception:
+                    logging.exception(
+                        "Automatic Results-board relocation failed for guild %s",
+                        guild.id,
+                    )
         await self.expire_replacement_offers()
+        await self.clean_group_up_only()
         await self.remove_expired_captain_assignments()
+        await self.announce_tankohh_stream()
+        await self.deliver_staff_recruitment_dms()
         events = await self.bot.db.fetchall(
-            "SELECT * FROM tournaments "
-            "WHERE status IN ('live','review','scheduled','closed')"
+            """SELECT * FROM tournaments
+               WHERE status IN ('live','review','scheduled','closed')
+                  OR (
+                    status='completed'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM automation_state a
+                      WHERE a.tournament_id=tournaments.id
+                        AND a.action='publication_complete'
+                    )
+                  )"""
         )
         for event in events:
             try:

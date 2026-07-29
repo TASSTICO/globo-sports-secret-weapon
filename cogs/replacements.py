@@ -413,13 +413,10 @@ class ReplacementCog(commands.Cog):
         return released, skipped
 
     async def _is_verified(self, interaction: discord.Interaction) -> bool:
-        if not isinstance(interaction.user, discord.Member) or not interaction.guild_id:
+        onboarding = self.bot.get_cog("PlayerCardOnboardingCog")
+        if not onboarding:
             return False
-        configured = await self.bot.db.get_setting(interaction.guild_id, "player_role_id")
-        if configured and any(role.id == int(configured) for role in interaction.user.roles):
-            return True
-        accepted_names = {"verified", "verified player", "🟢 verified player"}
-        return any(role.name.strip().casefold() in accepted_names for role in interaction.user.roles)
+        return await onboarding.require_competition_eligibility(interaction)
 
     async def _refresh_after_swap(self, interaction: discord.Interaction, tournament_id: int,
                                   team_id: int) -> None:
@@ -435,10 +432,6 @@ class ReplacementCog(commands.Cog):
     async def claim_opening(self, interaction: discord.Interaction, opening_id: int) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self._is_verified(interaction):
-            await interaction.followup.send(
-                "Only members with the **🟢 Verified Player** role can claim this spot.",
-                ephemeral=True,
-            )
             return
         player_cog = self.bot.get_cog("PlayerCog")
         registered_position = (
@@ -730,6 +723,8 @@ class ReplacementCog(commands.Cog):
                    note: str = ""):
         if not await require_player(interaction):
             return
+        if not await self._is_verified(interaction):
+            return
         event = await self.bot.db.fetchone(
             "SELECT id FROM tournaments WHERE id=? AND guild_id=?",
             (tournament_id, interaction.guild_id),
@@ -847,10 +842,6 @@ class ReplacementCog(commands.Cog):
             )
             return
         if not await self._is_verified(interaction):
-            await interaction.followup.send(
-                "You need the **🟢 Verified Player** role to accept this spot.",
-                ephemeral=True,
-            )
             return
         player_cog = self.bot.get_cog("PlayerCog")
         registered_position = (

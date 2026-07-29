@@ -8,8 +8,9 @@ from discord.ext import commands
 
 from checks import require_staff
 from database import utc_now
+from server_architecture import channel_id
 
-DEFAULT_PERFORMANCE_CHANNEL_ID = 1530475606867836938
+DEFAULT_PERFORMANCE_CHANNEL_ID = channel_id("tournament_performance")
 TOP25_EVENT_ONE_PERFORMANCE_MESSAGE_ID = 1530477154280935607
 
 
@@ -394,7 +395,7 @@ class StatsCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         tournament_id: int,
-        channel: discord.TextChannel | None = None,
+        channel: discord.TextChannel | discord.ForumChannel | None = None,
     ) -> None:
         if not await require_staff(interaction):
             return
@@ -410,12 +411,35 @@ class StatsCog(commands.Cog):
         channel = channel or interaction.guild.get_channel(
             DEFAULT_PERFORMANCE_CHANNEL_ID
         )
-        if not isinstance(channel, discord.TextChannel):
+        if not isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
             await interaction.response.send_message(
-                "Choose a valid text channel.", ephemeral=True
+                "Choose a valid text channel or performance forum.", ephemeral=True
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
+        if isinstance(channel, discord.ForumChannel):
+            library = self.bot.get_cog("ContentLibraryCog")
+            thread = (
+                await library.refresh_performance_forum(
+                    interaction.guild,
+                    tournament_id,
+                    interaction.user.id,
+                )
+                if library
+                else None
+            )
+            if thread is None:
+                await interaction.followup.send(
+                    "❌ I could not publish to the performance forum. Check the "
+                    "forum permissions and confirm ContentLibraryCog loaded.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                f"✅ Performance pages were refreshed in {thread.mention}.",
+                ephemeral=True,
+            )
+            return
         messages = await self.publish_performance_leaderboard(
             interaction.guild, tournament_id, channel
         )

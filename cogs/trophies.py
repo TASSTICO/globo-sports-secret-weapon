@@ -8,6 +8,27 @@ from checks import require_staff
 from database import utc_now
 
 
+def showcase_icon(name: str) -> str:
+    value = name.casefold()
+    if "champion" in value or "first place" in value:
+        return "🏆"
+    if "runner" in value or "second place" in value:
+        return "🥈"
+    if "third place" in value:
+        return "🥉"
+    if "mvp" in value:
+        return "⭐"
+    if "goal" in value or "golden boot" in value:
+        return "⚽"
+    if "assist" in value:
+        return "🎯"
+    if "defen" in value or "interception" in value:
+        return "🛡️"
+    if "save" in value or "keeper" in value:
+        return "🧤"
+    return "🏅"
+
+
 class TrophyCog(commands.Cog):
     trophy = app_commands.Group(name="trophy", description="Awards and trophy showcase.")
 
@@ -71,7 +92,11 @@ class TrophyCog(commands.Cog):
     @trophy.command(name="showcase", description="Show a player's trophies.")
     async def showcase(self, interaction: discord.Interaction, member: discord.Member):
         rows = await self.bot.db.fetchall(
-            "SELECT * FROM trophies WHERE guild_id=? AND user_id=? ORDER BY id DESC",
+            """SELECT tr.*, t.name AS tournament_name
+               FROM trophies tr
+               LEFT JOIN tournaments t ON t.id=tr.tournament_id
+               WHERE tr.guild_id=? AND tr.user_id=?
+               ORDER BY tr.id DESC""",
             (interaction.guild_id, member.id),
         )
         await interaction.response.send_message(

@@ -9,6 +9,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
+from competition_integrity import (
+    match_has_official_history,
+    protected_match_count,
+)
 from database import utc_now
 
 
@@ -412,6 +416,17 @@ class ScheduleCog(commands.Cog):
             return
 
         if replace_existing:
+            protected = await protected_match_count(
+                self.bot.db, tournament_id
+            )
+            if protected:
+                await interaction.followup.send(
+                    f"🔒 Schedule replacement blocked: **{protected}** match(es) "
+                    "contain official evidence or statistics. Use the "
+                    "Commissioner archive/void workflow instead.",
+                    ephemeral=True,
+                )
+                return
             await self.bot.db.execute(
                 "DELETE FROM matches WHERE tournament_id=?",
                 (tournament_id,),
@@ -831,6 +846,14 @@ C vs E
             )
             return
 
+        if await match_has_official_history(self.bot.db, match_id):
+            await interaction.followup.send(
+                "🔒 This match contains official evidence or statistics and "
+                "cannot be deleted. Archive or void it through the "
+                "Commissioner workflow.",
+                ephemeral=True,
+            )
+            return
         await self.bot.db.execute(
             "DELETE FROM matches WHERE id=?",
             (match_id,),
@@ -905,6 +928,17 @@ C vs E
             )
             return
 
+        protected = await protected_match_count(
+            self.bot.db, tournament_id
+        )
+        if protected:
+            await interaction.followup.send(
+                f"🔒 Schedule clearing blocked: **{protected}** match(es) "
+                "contain official evidence or statistics. Archive or void "
+                "those matches instead.",
+                ephemeral=True,
+            )
+            return
         await self.bot.db.execute(
             "DELETE FROM matches WHERE tournament_id=?",
             (tournament_id,),

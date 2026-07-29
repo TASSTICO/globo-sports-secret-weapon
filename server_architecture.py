@@ -33,6 +33,13 @@ class ChannelRoute:
 
 
 CHANNELS = {
+    "announcements": ChannelRoute(
+        "announcements",
+        "📢┃ANNOUNCEMENTS",
+        1513600556134961375,
+        "everyone",
+        "Official club announcements and scheduled community votes.",
+    ),
     "player_cards": ChannelRoute(
         "player_cards",
         "🎴┃PLAYER-CARDS",
@@ -92,16 +99,30 @@ CHANNELS = {
     "challenge_center": ChannelRoute(
         "challenge_center",
         "⚔️┃LADDER-CHALLENGES",
-        1528486279040340099,
+        1530642908640841861,
         "verified",
-        "Canonical challenge rules and player interactions.",
+        "Visual action center for ladder challenge interactions.",
+    ),
+    "competition_rules": ChannelRoute(
+        "competition_rules",
+        "📘┃COMPETITION-RULES",
+        1530642964773339138,
+        "verified",
+        "The single authoritative Top 25 and Ladder ruleset.",
     ),
     "tournament_performance": ChannelRoute(
         "tournament_performance",
-        "📊┃TOURNAMENT-PERFORMANCE",
-        1530475606867836938,
+        "📊┃PLAYER-PERFORMANCE",
+        1531120535491186870,
         "verified",
-        "Approved tournament performance statistics.",
+        "Gallery forum for approved tournament performance datasets.",
+    ),
+    "rankings_library": ChannelRoute(
+        "rankings_library",
+        "🏆┃TOP-25-RANKINGS-ARCHIVE",
+        1531121758256631838,
+        "verified",
+        "Gallery forum for official ranking documents and archived datasets.",
     ),
     "live_match_center": ChannelRoute(
         "live_match_center",
@@ -133,9 +154,16 @@ CHANNELS = {
     ),
 }
 
+CHANNEL_ALIASES = {
+    # Match Passports are staff operational records, never public live-board
+    # messages. They may still be published manually by staff when needed.
+    "match_passports": "commissioner_review",
+}
+
 
 def channel(key: str) -> ChannelRoute:
     """Return a permanent channel route or fail loudly during development."""
+    key = CHANNEL_ALIASES.get(key, key)
     try:
         return CHANNELS[key]
     except KeyError as exc:

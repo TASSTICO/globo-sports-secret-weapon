@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import csv
 import hashlib
 import io
 import json
+import logging
 import re
 
 import discord
@@ -16,16 +18,32 @@ from discord.ext import commands, tasks
 from checks import require_match_participant, require_staff, serialized
 from config import settings
 from database import utc_now
+from evidence_safety import EvidenceSafety
 from server_architecture import channel_id
 
-DEFAULT_STAT_REVIEW_CHANNEL_ID = channel_id("staff_feed")
+DEFAULT_STAT_REVIEW_CHANNEL_ID = channel_id("commissioner_review")
 MATCH_RESULTS_CHANNEL_ID = channel_id("submit_results")
 SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
+LOGGER = logging.getLogger(__name__)
 
 
 def normalized(value: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", value.casefold()).split())
+
+
+def individual_game_number(context: str) -> int | None:
+    """Return one game number only when the caption identifies exactly one."""
+    matches = re.findall(
+        r"\b(?:individual\s+|missing\s+)?game\s*#?\s*(\d{1,2})\b",
+        context,
+        re.I,
+    )
+    numbers = {int(value) for value in matches}
+    if len(numbers) != 1:
+        return None
+    number = numbers.pop()
+    return number if 1 <= number <= 9 else None
 
 
 def json_object(text: str) -> dict:
@@ -401,25 +419,193 @@ class MatchStatReviewView(discord.ui.View):
         await self.cog.reject_match_stats(interaction, self.match_id)
 
 
+class AutomaticLadderOutcomeButton(discord.ui.Button):
+    def __init__(
+        self,
+        cog: "StatScannerCog",
+        source: discord.Message,
+        challenge_id: int,
+        score: str,
+        label: str,
+        style: discord.ButtonStyle,
+    ):
+        score_key = score.replace("-", "_")
+        super().__init__(
+            label=label,
+            style=style,
+            custom_id=(
+                f"globo:evidence-route:{source.id}:"
+                f"{challenge_id}:{score_key}"
+            ),
+        )
+        self.cog = cog
+        self.source = source
+        self.challenge_id = challenge_id
+        self.score = score
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.source.author.id:
+            if not await require_staff(interaction):
+                return
+        await interaction.response.defer(ephemeral=True)
+        accepted = False
+        try:
+            await self.cog._process_challenge_evidence(
+                self.source, self.challenge_id, self.score
+            )
+            accepted = bool(
+                await self.cog.bot.db.fetchone(
+                    """SELECT 1 FROM ladder_evidence_packages
+                       WHERE source_message_id=? LIMIT 1""",
+                    (self.source.id,),
+                )
+            )
+            await interaction.followup.send(
+                (
+                    "Evidence was safely routed to staff review."
+                    if accepted
+                    else "The evidence was not accepted. Read the channel response "
+                    "and correct the submission."
+                ),
+                ephemeral=True,
+            )
+            if accepted:
+                await self.cog._resolve_route_prompt(self.source.id)
+            if accepted and interaction.message:
+                await interaction.message.delete()
+        finally:
+            if accepted:
+                self.view.stop()
+
+
+class AutomaticTournamentRouteButton(discord.ui.Button):
+    def __init__(self, cog: "StatScannerCog", source: discord.Message):
+        super().__init__(
+            label="Tournament Match",
+            emoji="🏟️",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"globo:evidence-route:{source.id}:tournament",
+        )
+        self.cog = cog
+        self.source = source
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.source.author.id:
+            if not await require_staff(interaction):
+                return
+        await interaction.response.defer(ephemeral=True)
+        accepted = False
+        try:
+            await self.cog._process_result_message(
+                self.source, force_tournament=True
+            )
+            accepted = bool(
+                await self.cog.bot.db.fetchone(
+                    """SELECT 1 FROM competition_evidence
+                       WHERE source_message_id=?
+                         AND competition_type!='ladder'
+                       LIMIT 1""",
+                    (self.source.id,),
+                )
+            )
+            await interaction.followup.send(
+                (
+                    "Evidence was safely routed to tournament processing."
+                    if accepted
+                    else "The evidence was not accepted. Read the channel response "
+                    "and correct the submission."
+                ),
+                ephemeral=True,
+            )
+            if accepted:
+                await self.cog._resolve_route_prompt(self.source.id)
+            if accepted and interaction.message:
+                await interaction.message.delete()
+        finally:
+            if accepted:
+                self.view.stop()
+
+
+class AutomaticEvidenceRouteView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "StatScannerCog",
+        source: discord.Message,
+        challenge_id: int,
+        *,
+        tournament_possible: bool,
+    ):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.source = source
+        games = len(
+            [
+                item
+                for item in source.attachments
+                if (item.content_type or "").casefold().startswith("image/")
+            ]
+        )
+        choices = cog.automatic_ladder_outcomes(games)
+        for index, (label, score) in enumerate(choices):
+            self.add_item(
+                AutomaticLadderOutcomeButton(
+                    cog,
+                    source,
+                    challenge_id,
+                    score,
+                    label,
+                    (
+                        discord.ButtonStyle.success
+                        if index == 0
+                        else discord.ButtonStyle.primary
+                    ),
+                )
+            )
+        if tournament_possible:
+            self.add_item(AutomaticTournamentRouteButton(cog, source))
+
 class StatScannerCog(commands.Cog):
     scan = app_commands.Group(name="stat-scan", description="Extract and approve player stats from screenshots.")
     key = app_commands.Group(name="stat-key", description="Configure performance-point scoring weights.")
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.evidence = EvidenceSafety(bot.db)
         self._approval_lock = asyncio.Lock()
         self._intake_lock = asyncio.Lock()
         self._intake_semaphore = asyncio.Semaphore(3)
         self._message_context: dict[int, str] = {}
+        self._near_duplicate_attachments: dict[int, set[int]] = {}
+        self._pending_intake_choices: set[int] = set()
         if hasattr(bot, "wait_until_ready"):
             self.backfill_results_channel.start()
+            self.evidence_queue_watchdog.start()
+
+    @staticmethod
+    def automatic_ladder_outcomes(
+        screenshot_count: int,
+    ) -> tuple[tuple[str, str], ...]:
+        """Return the only valid BO3 winner choices for an evidence package."""
+        if screenshot_count == 2:
+            return (
+                ("Challenger won 2-0", "2-0"),
+                ("Defender won 2-0", "0-2"),
+            )
+        if screenshot_count == 3:
+            return (
+                ("Challenger won 2-1", "2-1"),
+                ("Defender won 2-1", "1-2"),
+            )
+        return ()
 
     def cog_unload(self) -> None:
         self.backfill_results_channel.cancel()
+        self.evidence_queue_watchdog.cancel()
 
     async def cog_load(self) -> None:
         rows = await self.bot.db.fetchall(
-            "SELECT id FROM stat_scan_batches WHERE status='pending'"
+            """SELECT id FROM stat_scan_batches
+               WHERE status IN ('pending','reversed')"""
         )
         for row in rows:
             count = await self.bot.db.fetchone(
@@ -434,24 +620,255 @@ class StatScannerCog(commands.Cog):
             self.bot.add_view(view)
         matches = await self.bot.db.fetchall(
             """SELECT DISTINCT match_id FROM stat_scan_batches
-               WHERE status='pending' AND EXISTS (
+               WHERE status IN ('pending','reversed') AND EXISTS (
                    SELECT 1 FROM stat_scan_rows r
                    WHERE r.batch_id=stat_scan_batches.id
                )"""
         )
         for match in matches:
             self.bot.add_view(MatchStatReviewView(self, match["match_id"]))
+        prompts = await self.bot.db.fetchall(
+            """SELECT * FROM evidence_route_prompts
+               WHERE status='pending' ORDER BY created_at"""
+        )
+        for prompt in prompts:
+            source_channel = self.bot.get_channel(
+                int(prompt["source_channel_id"])
+            )
+            if source_channel is None:
+                try:
+                    source_channel = await self.bot.fetch_channel(
+                        int(prompt["source_channel_id"])
+                    )
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    source_channel = None
+            try:
+                source = (
+                    await source_channel.fetch_message(
+                        int(prompt["source_message_id"])
+                    )
+                    if source_channel
+                    else None
+                )
+            except (
+                AttributeError,
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                source = None
+            if source is None:
+                await self.bot.db.execute(
+                    """UPDATE evidence_route_prompts
+                       SET status='expired',updated_at=?
+                       WHERE source_message_id=? AND status='pending'""",
+                    (utc_now(), prompt["source_message_id"]),
+                )
+                prompt_channel = self.bot.get_channel(
+                    int(prompt["prompt_channel_id"])
+                )
+                if prompt_channel is None:
+                    try:
+                        prompt_channel = await self.bot.fetch_channel(
+                            int(prompt["prompt_channel_id"])
+                        )
+                    except (
+                        discord.NotFound,
+                        discord.Forbidden,
+                        discord.HTTPException,
+                    ):
+                        prompt_channel = None
+                if prompt_channel:
+                    try:
+                        orphan = await prompt_channel.fetch_message(
+                            int(prompt["prompt_message_id"])
+                        )
+                        await orphan.delete()
+                    except (
+                        AttributeError,
+                        discord.NotFound,
+                        discord.Forbidden,
+                        discord.HTTPException,
+                    ):
+                        pass
+                continue
+            prompt_channel = self.bot.get_channel(
+                int(prompt["prompt_channel_id"])
+            )
+            if prompt_channel is None:
+                try:
+                    prompt_channel = await self.bot.fetch_channel(
+                        int(prompt["prompt_channel_id"])
+                    )
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    prompt_channel = None
+            try:
+                prompt_message = (
+                    await prompt_channel.fetch_message(
+                        int(prompt["prompt_message_id"])
+                    )
+                    if prompt_channel
+                    else None
+                )
+            except (
+                AttributeError,
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                prompt_message = None
+            already_routed = await self.bot.db.fetchone(
+                """SELECT 1 FROM competition_evidence
+                   WHERE source_message_id=? LIMIT 1""",
+                (source.id,),
+            )
+            if already_routed:
+                await self._resolve_route_prompt(source.id)
+                if prompt_message:
+                    try:
+                        await prompt_message.delete()
+                    except (
+                        discord.NotFound,
+                        discord.Forbidden,
+                        discord.HTTPException,
+                    ):
+                        pass
+                continue
+            if prompt_message is None:
+                await self.bot.db.execute(
+                    """UPDATE evidence_route_prompts
+                       SET status='expired',updated_at=?
+                       WHERE source_message_id=? AND status='pending'""",
+                    (utc_now(), source.id),
+                )
+                await self._post_route_prompt(
+                    source,
+                    int(prompt["challenge_id"]),
+                    tournament_possible=bool(
+                        prompt["tournament_possible"]
+                    ),
+                    title="🤖 Evidence Routing Restored",
+                    description=(
+                        "The bot restarted before this evidence was routed. "
+                        "Choose the series winner below to continue safely."
+                    ),
+                )
+                continue
+            self._pending_intake_choices.add(source.id)
+            self.bot.add_view(
+                AutomaticEvidenceRouteView(
+                    self,
+                    source,
+                    int(prompt["challenge_id"]),
+                    tournament_possible=bool(
+                        prompt["tournament_possible"]
+                    ),
+                ),
+                message_id=int(prompt["prompt_message_id"]),
+            )
+
+    async def _resolve_route_prompt(self, source_message_id: int) -> None:
+        await self.bot.db.execute(
+            """UPDATE evidence_route_prompts
+               SET status='resolved',updated_at=?
+               WHERE source_message_id=? AND status='pending'""",
+            (utc_now(), source_message_id),
+        )
+        self._pending_intake_choices.discard(source_message_id)
+
+    async def _post_route_prompt(
+        self,
+        source: discord.Message,
+        challenge_id: int,
+        *,
+        tournament_possible: bool,
+        title: str,
+        description: str,
+    ) -> None:
+        existing = await self.bot.db.fetchone(
+            """SELECT status FROM evidence_route_prompts
+               WHERE source_message_id=?""",
+            (source.id,),
+        )
+        if existing and existing["status"] in ("pending", "resolved"):
+            if existing["status"] == "pending":
+                self._pending_intake_choices.add(source.id)
+            return
+        self._pending_intake_choices.add(source.id)
+        prompt = None
+        try:
+            prompt = await source.reply(
+                embed=discord.Embed(
+                    title=title,
+                    description=description,
+                    color=discord.Color.blurple(),
+                ),
+                view=AutomaticEvidenceRouteView(
+                    self,
+                    source,
+                    challenge_id,
+                    tournament_possible=tournament_possible,
+                ),
+                mention_author=False,
+            )
+            now = utc_now()
+            await self.bot.db.execute(
+                """INSERT INTO evidence_route_prompts(
+                   source_message_id,guild_id,source_channel_id,
+                   prompt_channel_id,prompt_message_id,challenge_id,
+                   tournament_possible,status,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,'pending',?,?)
+                   ON CONFLICT(source_message_id) DO UPDATE SET
+                     prompt_channel_id=excluded.prompt_channel_id,
+                     prompt_message_id=excluded.prompt_message_id,
+                     challenge_id=excluded.challenge_id,
+                     tournament_possible=excluded.tournament_possible,
+                     status='pending',
+                     updated_at=excluded.updated_at""",
+                (
+                    source.id,
+                    source.guild.id,
+                    source.channel.id,
+                    prompt.channel.id,
+                    prompt.id,
+                    challenge_id,
+                    int(tournament_possible),
+                    now,
+                    now,
+                ),
+            )
+        except Exception:
+            self._pending_intake_choices.discard(source.id)
+            if prompt:
+                try:
+                    await prompt.delete()
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    pass
+            raise
 
     async def pair_player(
         self, guild_id: int, batch_id: int, row_number: int, user_id: int
     ) -> tuple[bool, str]:
         batch = await self.bot.db.fetchone(
             """SELECT * FROM stat_scan_batches
-               WHERE id=? AND guild_id=? AND status='pending'""",
+               WHERE id=? AND guild_id=?
+                 AND status IN ('pending','reversed')""",
             (batch_id, guild_id),
         )
         row = await self.bot.db.fetchone(
-            "SELECT detected_name FROM stat_scan_rows "
+            "SELECT detected_name,team_id FROM stat_scan_rows "
             "WHERE batch_id=? AND row_number=?",
             (batch_id, row_number),
         )
@@ -460,15 +877,27 @@ class StatScannerCog(commands.Cog):
                WHERE tournament_id=? AND user_id=?""",
             (batch["tournament_id"], user_id),
         ) if batch and user_id else None
-        if not batch or not row or not roster:
+        if not batch or not row:
             return False, (
-                "That row or rostered Discord player could not be found. "
+                "That batch or extracted row could not be found. "
                 "Use the row number shown on the ticket."
             )
+        team_id = roster["team_id"] if roster else row["team_id"]
+        if not team_id:
+            return False, (
+                "This fill-in has no team assignment on the screenshot row. "
+                "Correct the row's team before pairing the player."
+            )
+        valid_team = await self.bot.db.fetchone(
+            "SELECT id FROM teams WHERE id=? AND tournament_id=?",
+            (team_id, batch["tournament_id"]),
+        )
+        if not valid_team:
+            return False, "The selected team does not belong to this event."
         await self.bot.db.execute(
             """UPDATE stat_scan_rows SET user_id=?,team_id=?,resolution='staff',
                confidence=1 WHERE batch_id=? AND row_number=?""",
-            (user_id, roster["team_id"], batch_id, row_number),
+            (user_id, team_id, batch_id, row_number),
         )
         await self.bot.db.execute(
             """INSERT OR IGNORE INTO player_aliases(
@@ -1345,11 +1774,13 @@ class StatScannerCog(commands.Cog):
                 perceptual = None
             if digest in local_hashes:
                 continue
-            if perceptual and any(
-                visually_same(perceptual, known)
-                for known in (*known_visual_hashes, *local_visual_hashes)
-            ):
-                continue
+            near_duplicate = bool(
+                perceptual
+                and any(
+                    visually_same(perceptual, known)
+                    for known in (*known_visual_hashes, *local_visual_hashes)
+                )
+            )
             local_hashes.add(digest)
             if perceptual:
                 local_visual_hashes.append(perceptual)
@@ -1358,6 +1789,10 @@ class StatScannerCog(commands.Cog):
                 (digest,),
             )
             if not exists:
+                if near_duplicate:
+                    self._near_duplicate_attachments.setdefault(
+                        message.id, set()
+                    ).add(item.id)
                 unique.append((item, digest, perceptual))
         return unique
 
@@ -1384,13 +1819,369 @@ class StatScannerCog(commands.Cog):
         embed.set_image(url=images[0].url)
         await channel.send(embed=embed)
 
+    @staticmethod
+    def _ladder_visual_hash(payload: bytes) -> str | None:
+        try:
+            with Image.open(io.BytesIO(payload)) as source:
+                image = source.convert("L").resize(
+                    (32, 18), Image.Resampling.LANCZOS
+                )
+                pixels = list(image.getdata())
+            average = sum(pixels) / len(pixels)
+            bits = "".join(
+                "1" if pixel >= average else "0" for pixel in pixels
+            )
+            return "".join(
+                f"{int(bits[index:index + 4], 2):x}"
+                for index in range(0, len(bits), 4)
+            )
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _visual_hash_distance(first: str, second: str) -> int:
+        if len(first) != len(second):
+            return 10_000
+        return sum(
+            (int(a, 16) ^ int(b, 16)).bit_count()
+            for a, b in zip(first, second)
+        )
+
+    async def _process_challenge_evidence(
+        self,
+        message: discord.Message,
+        challenge_id: int,
+        remainder: str,
+    ) -> None:
+        """Route an anchored Challenge submission away from tournament intake."""
+        attachments = list(message.attachments)
+        images = [
+            item
+            for item in attachments
+            if (item.content_type or "").casefold().startswith("image/")
+        ]
+        if len(images) != len(attachments) or not images or len(images) > 3:
+            await message.reply(
+                "⚠️ Ladder evidence accepts **1–3 image files only**. "
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        score_match = re.search(
+            r"\b(?:score\s*:?\s*)?([012])\s*[-–]\s*([012])\b",
+            remainder,
+            re.I,
+        )
+        if not score_match:
+            await message.reply(
+                f"⚠️ Add the Challenger–Defender series score, for example "
+                f"`Challenge #{challenge_id} — 2-1`.\n"
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        challenger_score, defender_score = map(int, score_match.groups())
+        if (
+            challenger_score == defender_score
+            or max(challenger_score, defender_score) != 2
+            or min(challenger_score, defender_score) not in (0, 1)
+        ):
+            await message.reply(
+                "⚠️ A Best-of-3 ladder score must be **2–0, 0–2, 2–1, or 1–2**. "
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        required = challenger_score + defender_score
+        if len(images) != required:
+            await message.reply(
+                f"⚠️ This **{challenger_score}–{defender_score}** series requires "
+                f"exactly **{required} screenshots**; you attached **{len(images)}**.\n"
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        challenge = await self.bot.db.fetchone(
+            """SELECT c.*,d.challenge_id detail_id
+               FROM challenges c
+               JOIN ladder_challenge_details d ON d.challenge_id=c.id
+               WHERE c.id=? AND c.guild_id=?""",
+            (challenge_id, message.guild.id),
+        )
+        if not challenge:
+            await message.reply(
+                f"❌ Challenge **#{challenge_id}** does not exist in this server. "
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        if message.author.id not in (
+            challenge["challenger_id"],
+            challenge["defender_id"],
+        ):
+            await message.reply(
+                "❌ Only the Challenger or Defender captain can submit this evidence. "
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        if challenge["status"] != "live":
+            await message.reply(
+                f"❌ Challenge **#{challenge_id}** is `{challenge['status']}` rather "
+                "than live. Staff must reopen it before new evidence is accepted.\n"
+                "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+
+        payloads: list[tuple[discord.Attachment, str, str | None]] = []
+        local_hashes: set[str] = set()
+        for item in images:
+            if item.size > MAX_SCREENSHOT_BYTES:
+                await message.reply(
+                    f"❌ `{item.filename}` is larger than the 20 MB safety limit.",
+                    mention_author=False,
+                )
+                return
+            try:
+                payload = await item.read(use_cached=True)
+            except discord.HTTPException:
+                await message.reply(
+                    f"❌ Discord could not render `{item.filename}`. Re-upload it "
+                    "as PNG, JPEG, or WebP.",
+                    mention_author=False,
+                )
+                return
+            digest = hashlib.sha256(payload).hexdigest()
+            if digest in local_hashes:
+                await message.reply(
+                    "🔁 The same screenshot was attached more than once. "
+                    "No evidence package was created.",
+                    mention_author=False,
+                )
+                return
+            local_hashes.add(digest)
+            payloads.append(
+                (item, digest, self._ladder_visual_hash(payload))
+            )
+
+        known_visuals = [
+            row["perceptual_hash"]
+            for row in await self.bot.db.fetchall(
+                """SELECT perceptual_hash FROM competition_evidence
+                   WHERE guild_id=? AND competition_type='ladder'
+                     AND perceptual_hash IS NOT NULL
+                     AND state NOT IN ('REJECTED','VOID')""",
+                (message.guild.id,),
+            )
+        ]
+        now = utc_now()
+        async with self.bot.db._write_lock:
+            connection = self.bot.db.connection
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                active = await (
+                    await connection.execute(
+                        """SELECT id FROM ladder_evidence_packages
+                           WHERE challenge_id=? AND active=1""",
+                        (challenge_id,),
+                    )
+                ).fetchone()
+                if active:
+                    raise ValueError(
+                        "A ladder evidence package is already awaiting staff review."
+                    )
+                for _, digest, _ in payloads:
+                    duplicate = await (
+                        await connection.execute(
+                            """SELECT id FROM competition_evidence
+                               WHERE guild_id=? AND competition_type='ladder'
+                                 AND content_hash=?
+                                 AND state NOT IN ('REJECTED','VOID')
+                               LIMIT 1""",
+                            (message.guild.id, digest),
+                        )
+                    ).fetchone()
+                    if duplicate:
+                        raise ValueError(
+                            "One of these screenshots was already used as ladder evidence."
+                        )
+                revision_row = await (
+                    await connection.execute(
+                        """SELECT COALESCE(MAX(revision),0)+1 revision
+                           FROM ladder_evidence_packages WHERE challenge_id=?""",
+                        (challenge_id,),
+                    )
+                ).fetchone()
+                revision = int(revision_row["revision"])
+                package_cursor = await connection.execute(
+                    """INSERT INTO ladder_evidence_packages(
+                       guild_id,challenge_id,revision,status,active,
+                       challenger_score,defender_score,submitted_by,
+                       source_channel_id,source_message_id,created_at,updated_at)
+                       VALUES(?,?,?,'pending',1,?,?,?,?,?,?,?)""",
+                    (
+                        message.guild.id,
+                        challenge_id,
+                        revision,
+                        challenger_score,
+                        defender_score,
+                        message.author.id,
+                        message.channel.id,
+                        message.id,
+                        now,
+                        now,
+                    ),
+                )
+                package_id = package_cursor.lastrowid
+                urls: list[str] = []
+                for game_number, (item, digest, perceptual) in enumerate(
+                    payloads, 1
+                ):
+                    near_duplicate = bool(
+                        perceptual
+                        and any(
+                            self._visual_hash_distance(perceptual, known) <= 36
+                            for known in known_visuals
+                        )
+                    )
+                    reasons = (
+                        ["POSSIBLE_NEAR_DUPLICATE"] if near_duplicate else []
+                    )
+                    evidence_cursor = await connection.execute(
+                        """INSERT INTO competition_evidence(
+                           guild_id,source_channel_id,source_message_id,
+                           source_attachment_id,submitted_by,competition_type,
+                           tournament_id,match_id,challenge_id,game_number,
+                           original_filename,attachment_url,content_hash,
+                           perceptual_hash,state,quarantine_reasons,
+                           created_at,updated_at)
+                           VALUES(?,?,?,?,?,'ladder',NULL,NULL,?,?,?,?,?,?,?,
+                                  ?,?,?)""",
+                        (
+                            message.guild.id,
+                            message.channel.id,
+                            message.id,
+                            item.id,
+                            message.author.id,
+                            challenge_id,
+                            game_number,
+                            item.filename[:255],
+                            item.url,
+                            digest,
+                            perceptual,
+                            "NEEDS_REVIEW",
+                            json.dumps(reasons),
+                            now,
+                            now,
+                        ),
+                    )
+                    await connection.execute(
+                        """INSERT INTO ladder_evidence_items(
+                           package_id,game_number,competition_evidence_id,
+                           source_attachment_id,original_filename,source_url,
+                           content_hash,perceptual_hash,created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (
+                            package_id,
+                            game_number,
+                            evidence_cursor.lastrowid,
+                            item.id,
+                            item.filename[:255],
+                            item.url,
+                            digest,
+                            perceptual,
+                            now,
+                        ),
+                    )
+                    urls.append(item.url)
+                    if perceptual:
+                        known_visuals.append(perceptual)
+                await connection.execute(
+                    """UPDATE ladder_challenge_details
+                       SET challenger_score=?,defender_score=?,
+                           result_reported_by=?,evidence_url=?,
+                           review_note=NULL,reviewed_by=NULL,reviewed_at=NULL
+                       WHERE challenge_id=?""",
+                    (
+                        challenger_score,
+                        defender_score,
+                        message.author.id,
+                        "\n".join(urls)[:1500],
+                        challenge_id,
+                    ),
+                )
+                await connection.execute(
+                    "UPDATE challenges SET status='awaiting_review' WHERE id=?",
+                    (challenge_id,),
+                )
+                await connection.execute(
+                    """INSERT INTO ladder_evidence_events(
+                       guild_id,challenge_id,package_id,event_type,actor_id,
+                       details,request_key,created_at)
+                       VALUES(?,?,?,'submitted',?,?,?,?)""",
+                    (
+                        message.guild.id,
+                        challenge_id,
+                        package_id,
+                        message.author.id,
+                        json.dumps(
+                            {
+                                "score": (
+                                    f"{challenger_score}-{defender_score}"
+                                ),
+                                "images": len(images),
+                                "source_message_id": message.id,
+                            }
+                        ),
+                        f"ladder-submit:{message.guild.id}:{message.id}",
+                        now,
+                    ),
+                )
+                await connection.commit()
+            except Exception as exc:
+                await connection.rollback()
+                await message.reply(
+                    f"❌ Ladder evidence was not accepted: {exc}\n"
+                    "No tournament stat batch was created.",
+                    mention_author=False,
+                )
+                return
+
+        top25 = self.bot.get_cog("Top25Cog")
+        if top25:
+            await top25.post_case_update(
+                message.guild.id,
+                challenge_id,
+                "📨 Ladder Evidence Awaiting Staff Review",
+                (
+                    f"**Challenger:** <@{challenge['challenger_id']}> — "
+                    f"`{challenger_score}`\n"
+                    f"**Defender:** <@{challenge['defender_id']}> — "
+                    f"`{defender_score}`\n"
+                    f"**Submitted by:** {message.author.mention}\n"
+                    f"**Evidence package:** `P{package_id} · Revision {revision}`\n"
+                    f"[Open original submission]({message.jump_url})\n\n"
+                    "No ladder rank or statistic changes until staff approval."
+                ),
+                discord.Color.orange(),
+                "\n".join(item.url for item in images),
+                view=top25.ladder_review_view(challenge_id),
+            )
+        await message.reply(
+            f"✅ Connected to **Challenge #{challenge_id}** as ladder evidence.\n"
+            f"📸 Package **P{package_id}** · {len(images)} unique screenshots\n"
+            "📋 Routed to staff review · No tournament stat batch was created.",
+            mention_author=False,
+        )
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         async with self._intake_semaphore:
             await self._process_result_message(message)
 
     async def _process_result_message(
-        self, message: discord.Message
+        self, message: discord.Message, *, force_tournament: bool = False
     ) -> None:
         if (
             not message.guild
@@ -1398,14 +2189,134 @@ class StatScannerCog(commands.Cog):
             or message.channel.id != MATCH_RESULTS_CHANNEL_ID
         ):
             return
+        challenge_prefix = None if force_tournament else re.match(
+            r"^\s*challenge\s*#\s*(\d+)\b",
+            message.content or "",
+            re.I,
+        )
+        if challenge_prefix:
+            challenge_id = int(challenge_prefix.group(1))
+            remainder = (message.content or "")[challenge_prefix.end():]
+            score_present = re.search(
+                r"\b[012]\s*[-–]\s*[012]\b", remainder
+            )
+            challenge_images = [
+                item
+                for item in message.attachments
+                if (item.content_type or "").casefold().startswith("image/")
+            ]
+            if not score_present and len(challenge_images) in (2, 3):
+                if message.id in self._pending_intake_choices:
+                    return
+                await self._post_route_prompt(
+                    message,
+                    challenge_id,
+                    tournament_possible=False,
+                    title="🤖 One Final Choice",
+                    description=(
+                        f"I found **Ladder Challenge #{challenge_id}**. "
+                        "Choose the series winner; the screenshots are already "
+                        "attached."
+                    ),
+                )
+            else:
+                await self._process_challenge_evidence(
+                    message, challenge_id, remainder
+                )
+            return
         images = [
             item for item in message.attachments
             if (item.content_type or "").casefold().startswith("image/")
         ][:4]
         if not images:
             return
+        match_prefix = re.match(
+            r"^\s*match\s*#?\s*\d+\b",
+            message.content or "",
+            re.I,
+        )
+        if not force_tournament and not match_prefix:
+            live_challenges = await self.bot.db.fetchall(
+                """SELECT id,challenger_id,defender_id
+                   FROM challenges
+                   WHERE guild_id=? AND status='live'
+                     AND (challenger_id=? OR defender_id=?)
+                   ORDER BY id""",
+                (message.guild.id, message.author.id, message.author.id),
+            )
+            if len(live_challenges) > 1:
+                await message.reply(
+                    "⚠️ More than one live ladder challenge is linked to you. "
+                    "Nothing was processed. Staff must correct the duplicate "
+                    "active challenge before these screenshots can be routed.",
+                    mention_author=False,
+                )
+                return
+            if len(live_challenges) == 1:
+                if message.id in self._pending_intake_choices:
+                    return
+                tournament_possible = bool(
+                    await self.bot.db.fetchone(
+                        """SELECT 1
+                           FROM roster_members r
+                           JOIN matches m ON (
+                               m.tournament_id=r.tournament_id
+                               AND (m.team1_id=r.team_id OR m.team2_id=r.team_id)
+                           )
+                           JOIN tournaments t ON t.id=m.tournament_id
+                           WHERE r.user_id=? AND t.guild_id=?
+                             AND t.status NOT IN ('cancelled','archived')
+                             AND m.status NOT IN ('approved','cancelled')
+                           LIMIT 1""",
+                        (message.author.id, message.guild.id),
+                    )
+                )
+                if len(images) not in (2, 3):
+                    await message.reply(
+                        "📸 I found your active ladder challenge, but a Best-of-3 "
+                        "submission must contain exactly 2 or 3 screenshots in one "
+                        "message. Nothing was processed.",
+                        mention_author=False,
+                    )
+                    return
+                challenge_id = int(live_challenges[0]["id"])
+                description = (
+                    f"I found **Ladder Challenge #{challenge_id}** and "
+                    f"**{len(images)} screenshots**.\n"
+                    "Choose the series winner below. No command is required."
+                )
+                if tournament_possible:
+                    description += (
+                        "\n\nIf these belong to the event instead, choose "
+                        "**Tournament Match**."
+                    )
+                await self._post_route_prompt(
+                    message,
+                    challenge_id,
+                    tournament_possible=tournament_possible,
+                    title="🤖 Automatic Evidence Routing",
+                    description=description,
+                )
+                return
         unique_images = await self._unique_images(message, images)
         if not unique_images:
+            return
+        authoritative_images = []
+        for item, digest, perceptual in unique_images:
+            existing = await self.bot.db.fetchone(
+                """SELECT id FROM competition_evidence
+                   WHERE content_hash=? LIMIT 1""",
+                (digest,),
+            )
+            if existing is None:
+                authoritative_images.append((item, digest, perceptual))
+        unique_images = authoritative_images
+        if not unique_images:
+            await message.reply(
+                "🔁 This screenshot is already registered as official evidence. "
+                "No duplicate stat batch was created.",
+                mention_author=False,
+            )
             return
         images = [item for item, _, _ in unique_images]
         if await self.bot.db.fetchone(
@@ -1416,7 +2327,25 @@ class StatScannerCog(commands.Cog):
         match, match_confidence, reason = await self._identify_message_match(
             message, images
         )
+        context = self._message_context.get(
+            message.id, message.content or ""
+        )
+        game_number = individual_game_number(message.content or "")
         if not match:
+            for item, digest, perceptual in unique_images:
+                await self.evidence.register(
+                    guild_id=message.guild.id,
+                    channel_id=message.channel.id,
+                    message_id=message.id,
+                    attachment_id=item.id,
+                    submitted_by=message.author.id,
+                    filename=item.filename,
+                    attachment_url=item.url,
+                    content_hash=digest,
+                    perceptual_hash=perceptual,
+                    state="NEEDS_REVIEW",
+                    reasons=("MATCH_UNRESOLVED",),
+                )
             await self._post_unmatched_ticket(message, images, reason)
             return
             await message.reply(
@@ -1426,10 +2355,46 @@ class StatScannerCog(commands.Cog):
                 mention_author=False,
             )
             return
+        if game_number is not None:
+            best_of = int(match["best_of"] or 1)
+            if game_number > best_of:
+                game_number = None
         batch_id, players, resolved, stat_confidence, _ = (
             await self._ingest_message_stats(message, match, images)
         )
         for item, digest, perceptual in unique_images:
+            reasons = []
+            if item.id in self._near_duplicate_attachments.get(message.id, set()):
+                reasons.append("POSSIBLE_NEAR_DUPLICATE")
+            if players == 0:
+                reasons.append("IMAGE_UNREADABLE")
+            elif resolved < players:
+                reasons.append("PLAYER_UNRESOLVED")
+            registration = await self.evidence.register(
+                guild_id=message.guild.id,
+                channel_id=message.channel.id,
+                message_id=message.id,
+                attachment_id=item.id,
+                submitted_by=message.author.id,
+                filename=item.filename,
+                attachment_url=item.url,
+                content_hash=digest,
+                perceptual_hash=perceptual,
+                tournament_id=match["tournament_id"],
+                match_id=match["id"],
+                game_number=game_number,
+                state="NEEDS_REVIEW" if reasons else "EXTRACTED",
+                reasons=tuple(reasons),
+            )
+            if registration.state != "DUPLICATE":
+                await self.evidence.update(
+                    registration.evidence_id,
+                    state="NEEDS_REVIEW" if reasons else "EXTRACTED",
+                    reasons=tuple(reasons),
+                    match_id=match["id"],
+                    tournament_id=match["tournament_id"],
+                    stat_batch_id=batch_id,
+                )
             await self.bot.db.execute(
                 """INSERT OR IGNORE INTO processed_match_images(
                    content_hash,guild_id,channel_id,message_id,attachment_url,
@@ -1440,15 +2405,28 @@ class StatScannerCog(commands.Cog):
                     item.url, match["id"], batch_id, utc_now(), perceptual,
                 ),
             )
+        self._near_duplicate_attachments.pop(message.id, None)
         result_text = "result queued for manual comparison"
         live = self.bot.get_cog("LiveCenterCog")
-        if live:
+        if game_number is not None:
+            result_text = (
+                f"individual Game {game_number} evidence; "
+                "the Best-of-series result was not changed"
+            )
+        elif live:
             submission_id, first, second, result_confidence = (
                 await live.ingest_result_images(
                     match, message.author.id,
                     [item.url for item in images], message.id,
-                    self._message_context.get(message.id, message.content or ""),
+                    context,
                 )
+            )
+            await self.bot.db.execute(
+                """UPDATE competition_evidence
+                   SET result_submission_id=?,updated_at=?
+                   WHERE source_message_id=?
+                     AND state NOT IN ('DUPLICATE','REJECTED','VOID')""",
+                (submission_id, utc_now(), message.id),
             )
             score = (
                 f"{first}–{second}"
@@ -1459,7 +2437,6 @@ class StatScannerCog(commands.Cog):
                 f"result submission `{submission_id}`: **{score}** "
                 f"({result_confidence:.0%})"
             )
-        return
         await message.reply(
             f"✅ Connected to **Match {match['id']} — "
             f"{match['team1_name']} vs {match['team2_name']}**\n"
@@ -1507,6 +2484,261 @@ class StatScannerCog(commands.Cog):
 
     @backfill_results_channel.before_loop
     async def before_backfill_results_channel(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @staticmethod
+    def _queue_age_minutes(created_at: str) -> float:
+        try:
+            created = datetime.fromisoformat(
+                created_at.replace("Z", "+00:00")
+            )
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            return max(
+                0.0,
+                (
+                    datetime.now(timezone.utc)
+                    - created.astimezone(timezone.utc)
+                ).total_seconds()
+                / 60,
+            )
+        except (AttributeError, TypeError, ValueError):
+            return 0.0
+
+    async def _evidence_alert_channel(self):
+        channel = self.bot.get_channel(DEFAULT_STAT_REVIEW_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(
+                    DEFAULT_STAT_REVIEW_CHANNEL_ID
+                )
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                return None
+        return channel
+
+    async def _send_queue_alert(
+        self,
+        *,
+        guild_id: int,
+        subject_type: str,
+        subject_id: int,
+        title: str,
+        description: str,
+    ) -> None:
+        existing = await self.bot.db.fetchone(
+            """SELECT id FROM evidence_queue_alerts
+               WHERE subject_type=? AND subject_id=?
+                 AND alert_type='stalled'""",
+            (subject_type, subject_id),
+        )
+        if existing:
+            return
+        channel = await self._evidence_alert_channel()
+        if channel is None:
+            return
+        try:
+            alert = await channel.send(
+                embed=discord.Embed(
+                    title=title,
+                    description=description,
+                    color=discord.Color.orange(),
+                ).set_footer(
+                    text="Globo Sports • Automatic evidence queue monitor"
+                )
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            return
+        await self.bot.db.execute(
+            """INSERT OR IGNORE INTO evidence_queue_alerts(
+               guild_id,subject_type,subject_id,alert_type,
+               channel_id,message_id,created_at)
+               VALUES(?,?,?,'stalled',?,?,?)""",
+            (
+                guild_id,
+                subject_type,
+                subject_id,
+                alert.channel.id,
+                alert.id,
+                utc_now(),
+            ),
+        )
+
+    @tasks.loop(minutes=5)
+    async def evidence_queue_watchdog(self) -> None:
+        try:
+            now = utc_now()
+            await self.bot.db.execute(
+                """UPDATE evidence_queue_alerts SET resolved_at=?
+                   WHERE resolved_at IS NULL
+                     AND subject_type='route_prompt'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM evidence_route_prompts p
+                       WHERE p.source_message_id=
+                             evidence_queue_alerts.subject_id
+                         AND p.status='pending'
+                     )""",
+                (now,),
+            )
+            await self.bot.db.execute(
+                """UPDATE evidence_queue_alerts SET resolved_at=?
+                   WHERE resolved_at IS NULL
+                     AND subject_type='archive_evidence'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM competition_evidence e
+                       WHERE e.id=evidence_queue_alerts.subject_id
+                         AND e.state IN ('APPROVED','APPLIED')
+                         AND e.archive_message_id IS NULL
+                     )""",
+                (now,),
+            )
+            commissioner = self.bot.get_cog("CommissionerCog")
+            if commissioner and hasattr(
+                commissioner, "auto_archive_approved_evidence"
+            ):
+                guild_rows = await self.bot.db.fetchall(
+                    """SELECT DISTINCT guild_id FROM competition_evidence
+                       WHERE competition_type='tournament'
+                         AND state IN ('APPROVED','APPLIED')
+                         AND archive_message_id IS NULL"""
+                )
+                for guild_row in guild_rows:
+                    await commissioner.auto_archive_approved_evidence(
+                        int(guild_row["guild_id"]),
+                        limit=10,
+                    )
+            await self.bot.db.execute(
+                """UPDATE evidence_queue_alerts SET resolved_at=?
+                   WHERE resolved_at IS NULL
+                     AND subject_type='stat_batch'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM stat_scan_batches b
+                       WHERE b.id=evidence_queue_alerts.subject_id
+                         AND b.status='pending'
+                     )""",
+                (now,),
+            )
+            await self.bot.db.execute(
+                """UPDATE evidence_queue_alerts SET resolved_at=?
+                   WHERE resolved_at IS NULL
+                     AND subject_type='ladder_package'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM ladder_evidence_packages p
+                       WHERE p.id=evidence_queue_alerts.subject_id
+                         AND p.active=1 AND p.status='pending'
+                     )""",
+                (now,),
+            )
+            prompts = await self.bot.db.fetchall(
+                """SELECT * FROM evidence_route_prompts
+                   WHERE status='pending' ORDER BY created_at LIMIT 25"""
+            )
+            for prompt in prompts:
+                age = self._queue_age_minutes(prompt["created_at"])
+                if age < 15:
+                    continue
+                jump_url = (
+                    "https://discord.com/channels/"
+                    f"{prompt['guild_id']}/{prompt['source_channel_id']}/"
+                    f"{prompt['source_message_id']}"
+                )
+                await self._send_queue_alert(
+                    guild_id=int(prompt["guild_id"]),
+                    subject_type="route_prompt",
+                    subject_id=int(prompt["source_message_id"]),
+                    title="⏳ Evidence Routing Choice Waiting",
+                    description=(
+                        f"A player has not completed the winner/routing choice "
+                        f"for **{int(age)} minutes**.\n"
+                        f"**Challenge:** #{prompt['challenge_id']}\n"
+                        f"[Open screenshot submission]({jump_url})"
+                    ),
+                )
+            packages = await self.bot.db.fetchall(
+                """SELECT p.*,c.challenger_id,c.defender_id
+                   FROM ladder_evidence_packages p
+                   JOIN challenges c ON c.id=p.challenge_id
+                   WHERE p.active=1 AND p.status='pending'
+                   ORDER BY p.created_at LIMIT 25"""
+            )
+            for package in packages:
+                age = self._queue_age_minutes(package["created_at"])
+                if age < 30:
+                    continue
+                await self._send_queue_alert(
+                    guild_id=int(package["guild_id"]),
+                    subject_type="ladder_package",
+                    subject_id=int(package["id"]),
+                    title="📋 Ladder Evidence Awaiting Staff",
+                    description=(
+                        f"Package **P{package['id']}** for Challenge "
+                        f"**#{package['challenge_id']}** has waited "
+                        f"**{int(age)} minutes**.\n"
+                        f"<@{package['challenger_id']}> "
+                        f"**{package['challenger_score']}–"
+                        f"{package['defender_score']}** "
+                        f"<@{package['defender_id']}>\n"
+                        "Use the existing approval ticket. No rank has changed."
+                    ),
+                )
+            batches = await self.bot.db.fetchall(
+                """SELECT b.*,m.id official_match_id
+                   FROM stat_scan_batches b
+                   LEFT JOIN matches m ON m.id=b.match_id
+                   WHERE b.status='pending'
+                   ORDER BY b.created_at LIMIT 25"""
+            )
+            for batch in batches:
+                age = self._queue_age_minutes(batch["created_at"])
+                if age < 30:
+                    continue
+                await self._send_queue_alert(
+                    guild_id=int(batch["guild_id"]),
+                    subject_type="stat_batch",
+                    subject_id=int(batch["id"]),
+                    title="📊 Tournament Statistics Awaiting Staff",
+                    description=(
+                        f"Stat batch **B{batch['id']}** for Match "
+                        f"**#{batch['match_id']}** has waited "
+                        f"**{int(age)} minutes**.\n"
+                        "Use the existing approval ticket. Player totals and "
+                        "standings have not changed."
+                    ),
+                )
+            unarchived = await self.bot.db.fetchall(
+                """SELECT id,guild_id,match_id,updated_at
+                   FROM competition_evidence
+                   WHERE competition_type='tournament'
+                     AND state IN ('APPROVED','APPLIED')
+                     AND archive_message_id IS NULL
+                   ORDER BY updated_at LIMIT 25"""
+            )
+            for evidence in unarchived:
+                age = self._queue_age_minutes(evidence["updated_at"])
+                if age < 15:
+                    continue
+                await self._send_queue_alert(
+                    guild_id=int(evidence["guild_id"]),
+                    subject_type="archive_evidence",
+                    subject_id=int(evidence["id"]),
+                    title="📁 Approved Evidence Could Not Archive",
+                    description=(
+                        f"Evidence **#{evidence['id']}** for Match "
+                        f"**#{evidence['match_id']}** remains safely recorded "
+                        f"but has not reached the permanent archive after "
+                        f"**{int(age)} minutes**.\n"
+                        "Keep the source screenshot. Check archive permissions "
+                        "or use `/commissioner recover-evidence`."
+                    ),
+                )
+        except Exception:
+            LOGGER.exception("Automatic evidence queue watchdog failed")
+
+    @evidence_queue_watchdog.before_loop
+    async def before_evidence_queue_watchdog(self) -> None:
         await self.bot.wait_until_ready()
 
     @scan.command(name="submit", description="Extract a full player-stat batch from up to four screenshots.")
@@ -1723,6 +2955,22 @@ class StatScannerCog(commands.Cog):
         unusual = [str(row["row_number"]) for row in rows if max(row["goals"], row["assists"], row["interceptions"], row["saves"], row["mvps"]) > 99]
         if unusual:
             warnings.append("Unusually high values: " + ", ".join(unusual))
+        evidence_rows = await self.bot.db.fetchall(
+            """SELECT quarantine_reasons FROM competition_evidence
+               WHERE stat_batch_id=? AND state='NEEDS_REVIEW'""",
+            (batch["id"],),
+        )
+        evidence_reasons = sorted(
+            {
+                reason
+                for evidence in evidence_rows
+                for reason in json.loads(evidence["quarantine_reasons"] or "[]")
+            }
+        )
+        if evidence_reasons:
+            warnings.append(
+                "Evidence safety review: " + ", ".join(evidence_reasons)
+            )
         return warnings
 
     @scan.command(name="queue", description="Show pending, approved, and rejected screenshot batches for an event.")
@@ -1779,27 +3027,155 @@ class StatScannerCog(commands.Cog):
         data=io.BytesIO(output.getvalue().encode("utf-8-sig"))
         await interaction.response.send_message("Approved event-stat safety export:",file=discord.File(data,filename=f"globo-event-{tournament_id}-stats.csv"),ephemeral=True)
 
-    async def _rebuild_event_totals(self, guild_id: int, tournament_id: int, actor_id: int) -> None:
-        weights = await self._weights(guild_id, tournament_id)
-        rows = await self.bot.db.fetchall(
-            """SELECT c.user_id,c.team_id,r.display_name,SUM(c.goals) goals,SUM(c.assists) assists,
-               SUM(c.interceptions) interceptions,SUM(c.saves) saves,SUM(c.win) wins,SUM(c.mvps) mvps
-               FROM career_match_stats c JOIN matches m ON m.id=c.match_id
-               JOIN roster_members r ON r.tournament_id=m.tournament_id AND r.user_id=c.user_id
-               WHERE m.tournament_id=? GROUP BY c.user_id,c.team_id,r.display_name""", (tournament_id,))
+    async def _rebuild_match_from_ledger(
+        self,
+        db,
+        guild_id: int,
+        match_id: int,
+    ) -> None:
+        """Replace one career projection from immutable signed contributions."""
+        await db.execute(
+            "DELETE FROM career_match_stats WHERE guild_id=? AND match_id=?",
+            (guild_id, match_id),
+        )
+        await db.execute(
+            """INSERT INTO career_match_stats(
+                   match_id,guild_id,user_id,team_id,goals,assists,
+                   interceptions,saves,mvps,win,approved_at)
+               SELECT l.match_id,l.guild_id,l.user_id,l.team_id,
+                      SUM(l.goals_delta),SUM(l.assists_delta),
+                      SUM(l.interceptions_delta),SUM(l.saves_delta),
+                      SUM(l.mvps_delta),
+                      CASE
+                        WHEN l.team_id=m.team1_id
+                         AND m.team1_score>m.team2_score THEN 1
+                        WHEN l.team_id=m.team2_id
+                         AND m.team2_score>m.team1_score THEN 1
+                        ELSE 0
+                      END,
+                      ?
+               FROM stat_ledger_entries l
+               JOIN matches m ON m.id=l.match_id
+               WHERE l.guild_id=? AND l.match_id=?
+               GROUP BY l.match_id,l.guild_id,l.user_id,l.team_id
+               HAVING SUM(l.participation_delta)>0""",
+            (utc_now(), guild_id, match_id),
+        )
+
+    async def _rebuild_event_totals_in_transaction(
+        self,
+        db,
+        guild_id: int,
+        tournament_id: int,
+        actor_id: int,
+        weights,
+    ) -> None:
+        """Replace one event projection without exposing partial totals."""
+        await db.execute(
+            "DELETE FROM player_event_stats WHERE tournament_id=?",
+            (tournament_id,),
+        )
+        cursor = await db.execute(
+            """WITH totals AS (
+                   SELECT c.user_id,
+                          SUM(c.goals) goals,SUM(c.assists) assists,
+                          SUM(c.interceptions) interceptions,
+                          SUM(c.saves) saves,SUM(c.win) wins,
+                          SUM(c.mvps) mvps
+                   FROM career_match_stats c
+                   JOIN matches m ON m.id=c.match_id
+                   WHERE m.tournament_id=?
+                   GROUP BY c.user_id
+               )
+               SELECT totals.*,
+                      COALESCE(
+                        (
+                          SELECT r.team_id FROM roster_members r
+                          WHERE r.tournament_id=? AND r.user_id=totals.user_id
+                          ORDER BY r.is_sub ASC,r.id ASC LIMIT 1
+                        ),
+                        (
+                          SELECT c2.team_id FROM career_match_stats c2
+                          JOIN matches m2 ON m2.id=c2.match_id
+                          WHERE m2.tournament_id=?
+                            AND c2.user_id=totals.user_id
+                          ORDER BY c2.match_id DESC LIMIT 1
+                        )
+                      ) team_id,
+                      COALESCE(
+                        (
+                          SELECT NULLIF(TRIM(p.rematch_name),'')
+                          FROM player_profiles p
+                          WHERE p.guild_id=? AND p.user_id=totals.user_id
+                        ),
+                        (
+                          SELECT r.display_name FROM roster_members r
+                          WHERE r.tournament_id=? AND r.user_id=totals.user_id
+                          ORDER BY r.is_sub ASC,r.id ASC LIMIT 1
+                        ),
+                        CAST(totals.user_id AS TEXT)
+                      ) display_name
+               FROM totals
+               ORDER BY totals.user_id""",
+            (
+                tournament_id,
+                tournament_id,
+                tournament_id,
+                guild_id,
+                tournament_id,
+            ),
+        )
+        rows = await cursor.fetchall()
         for row in rows:
-            total = (row["goals"] * weights["goals_weight"] + row["assists"] * weights["assists_weight"] +
-                     row["interceptions"] * weights["interceptions_weight"] + row["saves"] * weights["saves_weight"] +
-                     row["wins"] * weights["wins_weight"] + row["mvps"] * weights["mvps_weight"])
-            await self.bot.db.execute(
-                """INSERT INTO player_event_stats(tournament_id,team_id,user_id,display_name,goals,assists,
-                   interceptions,saves,wins,mvps,performance_points,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(tournament_id,display_name) DO UPDATE SET team_id=excluded.team_id,user_id=excluded.user_id,
-                   goals=excluded.goals,assists=excluded.assists,interceptions=excluded.interceptions,saves=excluded.saves,
-                   wins=excluded.wins,mvps=excluded.mvps,performance_points=excluded.performance_points,
-                   updated_by=excluded.updated_by,updated_at=excluded.updated_at""",
-                (tournament_id, row["team_id"], row["user_id"], row["display_name"], row["goals"], row["assists"],
-                 row["interceptions"], row["saves"], row["wins"], row["mvps"], total, actor_id, utc_now()))
+            total = (
+                row["goals"] * weights["goals_weight"]
+                + row["assists"] * weights["assists_weight"]
+                + row["interceptions"] * weights["interceptions_weight"]
+                + row["saves"] * weights["saves_weight"]
+                + row["wins"] * weights["wins_weight"]
+                + row["mvps"] * weights["mvps_weight"]
+            )
+            await db.execute(
+                """INSERT INTO player_event_stats(
+                       tournament_id,team_id,user_id,display_name,goals,
+                       assists,interceptions,saves,wins,mvps,
+                       performance_points,updated_by,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    tournament_id,
+                    row["team_id"],
+                    row["user_id"],
+                    row["display_name"],
+                    row["goals"],
+                    row["assists"],
+                    row["interceptions"],
+                    row["saves"],
+                    row["wins"],
+                    row["mvps"],
+                    total,
+                    actor_id,
+                    utc_now(),
+                ),
+            )
+
+    async def _rebuild_event_totals(
+        self,
+        guild_id: int,
+        tournament_id: int,
+        actor_id: int,
+    ) -> None:
+        weights = await self._weights(guild_id, tournament_id)
+        async with self.bot.db._write_lock:
+            db = self.bot.db.connection
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await self._rebuild_event_totals_in_transaction(
+                    db, guild_id, tournament_id, actor_id, weights
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
 
     async def validate_batch_for_approval(
         self,
@@ -1810,7 +3186,8 @@ class StatScannerCog(commands.Cog):
     ) -> tuple[bool, str, object | None, object | None, list]:
         batch = await self.bot.db.fetchone(
             """SELECT * FROM stat_scan_batches
-               WHERE id=? AND guild_id=? AND status='pending'""",
+               WHERE id=? AND guild_id=?
+                 AND status IN ('pending','reversed')""",
             (batch_id, guild_id),
         )
         match = await self._match(batch["match_id"]) if batch else None
@@ -1866,72 +3243,449 @@ class StatScannerCog(commands.Cog):
         note: str = "",
         force: bool = False,
     ) -> tuple[bool, str, int | None]:
+        current_batch = await self.bot.db.fetchone(
+            """SELECT status,tournament_id FROM stat_scan_batches
+               WHERE id=? AND guild_id=?""",
+            (batch_id, guild_id),
+        )
+        if not current_batch:
+            return False, "That stat batch was not found.", None
+        if current_batch["status"] == "approved":
+            already_applied = await self.bot.db.fetchone(
+                """SELECT result_payload FROM application_idempotency
+                   WHERE guild_id=? AND operation_type='PLAYER_STATS_APPROVAL'
+                     AND entity_type='stat_batch' AND entity_id=?
+                     AND status='APPLIED'
+                   ORDER BY completed_at DESC,created_at DESC LIMIT 1""",
+                (guild_id, batch_id),
+            )
+            if not already_applied:
+                return (
+                    False,
+                    "This batch is marked approved but its application record "
+                    "is missing. Staff review is required.",
+                    current_batch["tournament_id"],
+                )
+            payload = json.loads(already_applied["result_payload"] or "{}")
+            tournament_id = payload.get("tournament_id")
+            if tournament_id:
+                await self._rebuild_event_totals(
+                    guild_id, int(tournament_id), actor_id
+                )
+            return (
+                True,
+                payload.get(
+                    "message",
+                    f"Batch {batch_id} was already applied; no totals changed.",
+                ),
+                tournament_id,
+            )
+        if current_batch["status"] not in ("pending", "reversed"):
+            return (
+                False,
+                f"Batch {batch_id} is {current_batch['status']} and cannot be approved.",
+                current_batch["tournament_id"],
+            )
         ready, reason, batch, match, rows = await self.validate_batch_for_approval(
             batch_id, guild_id, allow_warnings=force
         )
         if not ready or not batch or not match:
             return False, reason, batch["tournament_id"] if batch else None
+        weights = await self._weights(guild_id, batch["tournament_id"])
         async with self.bot.db._write_lock:
             db = self.bot.db.connection
             await db.execute("BEGIN IMMEDIATE")
             try:
-                for row in rows:
-                    won = int(
-                        (
-                            row["team_id"] == match["team1_id"]
-                            and match["team1_score"] > match["team2_score"]
-                        )
-                        or (
-                            row["team_id"] == match["team2_id"]
-                            and match["team2_score"] > match["team1_score"]
-                        )
-                    )
+                revision_row = await (
                     await db.execute(
-                        """INSERT INTO career_match_stats(
-                           match_id,guild_id,user_id,team_id,goals,assists,
-                           interceptions,saves,mvps,win,approved_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                           ON CONFLICT(match_id,user_id) DO UPDATE SET
-                           team_id=excluded.team_id,
-                           goals=career_match_stats.goals+excluded.goals,
-                           assists=career_match_stats.assists+excluded.assists,
-                           interceptions=career_match_stats.interceptions+
-                               excluded.interceptions,
-                           saves=career_match_stats.saves+excluded.saves,
-                           mvps=career_match_stats.mvps+excluded.mvps,
-                           win=MAX(career_match_stats.win,excluded.win),
-                           approved_at=excluded.approved_at""",
+                        """SELECT COUNT(DISTINCT operation_key) AS revisions
+                           FROM stat_ledger_entries
+                           WHERE source_type='stat_batch' AND source_id=?
+                             AND entry_type='APPLY'""",
+                        (batch_id,),
+                    )
+                ).fetchone()
+                revision = int(revision_row["revisions"] or 0) + 1
+                operation_key = f"stat_batch:{batch_id}:apply:v{revision}"
+                await db.execute(
+                    """INSERT INTO application_idempotency(
+                       operation_key,guild_id,operation_type,entity_type,
+                       entity_id,status,actor_id,created_at)
+                       VALUES(?,?,?,?,?,'STARTED',?,?)
+                       ON CONFLICT(operation_key) DO UPDATE SET
+                       actor_id=excluded.actor_id,status='STARTED'""",
+                    (
+                        operation_key, guild_id, "PLAYER_STATS_APPROVAL",
+                        "stat_batch", batch_id, actor_id, utc_now(),
+                    ),
+                )
+                for row in rows:
+                    await db.execute(
+                        """INSERT INTO stat_ledger_entries(
+                           guild_id,tournament_id,match_id,user_id,team_id,
+                           source_type,source_id,source_row_id,entry_type,
+                           participation_delta,goals_delta,assists_delta,
+                           interceptions_delta,saves_delta,mvps_delta,
+                           operation_key,actor_id,reason,created_at)
+                           VALUES(?,?,?,?,?,'stat_batch',?,?,'APPLY',
+                                  1,?,?,?,?,?,?,?,'Approved screenshot row',?)
+                           ON CONFLICT(operation_key,source_row_id,user_id)
+                           DO NOTHING""",
                         (
-                            match["id"], guild_id, row["user_id"],
-                            row["team_id"], row["goals"], row["assists"],
+                            guild_id, batch["tournament_id"], match["id"],
+                            row["user_id"], row["team_id"], batch_id, row["id"],
+                            row["goals"], row["assists"],
                             row["interceptions"], row["saves"], row["mvps"],
-                            won, utc_now(),
+                            operation_key, actor_id, utc_now(),
                         ),
                     )
-                await db.execute(
+                await self._rebuild_match_from_ledger(
+                    db, guild_id, match["id"]
+                )
+                await self._rebuild_event_totals_in_transaction(
+                    db,
+                    guild_id,
+                    batch["tournament_id"],
+                    actor_id,
+                    weights,
+                )
+                cursor = await db.execute(
                     """UPDATE stat_scan_batches SET status='approved',
                        reviewed_by=?,review_note=?,reviewed_at=?
-                       WHERE id=? AND status='pending'""",
+                       WHERE id=? AND status IN ('pending','reversed')""",
                     (actor_id, note[:500], utc_now(), batch_id),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "The stat batch changed before approval completed."
+                    )
+                result_message = (
+                    f"Approved {len(rows)} player rows from batch {batch_id}."
+                )
+                result_payload = json.dumps(
+                    {
+                        "batch_id": batch_id,
+                        "match_id": match["id"],
+                        "rows": len(rows),
+                        "tournament_id": batch["tournament_id"],
+                        "message": result_message,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                await db.execute(
+                    """UPDATE application_idempotency
+                       SET status='APPLIED',result_payload=?,completed_at=?
+                       WHERE operation_key=?""",
+                    (result_payload, utc_now(), operation_key),
+                )
+                await db.execute(
+                    """UPDATE competition_evidence
+                       SET state='APPLIED',approved_by=?,approved_at=?,
+                           quarantine_reasons='[]',updated_at=?
+                       WHERE stat_batch_id=?
+                         AND state NOT IN ('DUPLICATE','REJECTED','VOID')""",
+                    (actor_id, utc_now(), utc_now(), batch_id),
+                )
+                await db.execute(
+                    """INSERT INTO audit_log(
+                       guild_id,actor_id,action,details,created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        guild_id, actor_id, "stat_scan.approved",
+                        f"batch={batch_id}; match={match['id']}; rows={len(rows)}",
+                        utc_now(),
+                    ),
                 )
                 await db.commit()
             except Exception:
                 await db.rollback()
                 raise
-        await self._rebuild_event_totals(
-            guild_id, batch["tournament_id"], actor_id
-        )
-        await self.bot.db.audit(
-            guild_id,
-            actor_id,
-            "stat_scan.approved",
-            f"batch={batch_id}; match={match['id']}; rows={len(rows)}",
+        await self._post_approval_sync(
+            guild_id=guild_id,
+            tournament_id=int(batch["tournament_id"]),
+            match_id=int(match["id"]),
+            batch_id=batch_id,
+            actor_id=actor_id,
         )
         return (
             True,
-            f"Approved {len(rows)} player rows from batch {batch_id}.",
+            result_message,
             batch["tournament_id"],
         )
+
+    async def _post_approval_sync(
+        self,
+        *,
+        guild_id: int,
+        tournament_id: int,
+        match_id: int,
+        batch_id: int,
+        actor_id: int,
+    ) -> dict[str, bool]:
+        """Run safe, repeatable post-approval work without risking stat data."""
+        results = {
+            "queue": False,
+            "archive": False,
+            "checklist": False,
+            "live_center": False,
+        }
+
+        async def attempt(name: str, operation) -> None:
+            try:
+                await operation()
+                results[name] = True
+            except Exception as exc:
+                LOGGER.exception(
+                    "Post-approval %s sync failed for stat batch %s: %s",
+                    name,
+                    batch_id,
+                    exc,
+                )
+
+        async def resolve_queue() -> None:
+            await self.bot.db.execute(
+                """UPDATE evidence_queue_alerts SET resolved_at=?
+                   WHERE subject_type='stat_batch' AND subject_id=?
+                     AND resolved_at IS NULL""",
+                (utc_now(), batch_id),
+            )
+
+        async def archive_evidence() -> None:
+            commissioner = self.bot.get_cog("CommissionerCog")
+            if not commissioner or not hasattr(
+                commissioner, "auto_archive_approved_evidence"
+            ):
+                raise RuntimeError("Commissioner evidence archive is unavailable.")
+            archived, failed = await commissioner.auto_archive_approved_evidence(
+                guild_id,
+                limit=10,
+                stat_batch_id=batch_id,
+            )
+            outstanding = await self.bot.db.fetchone(
+                """SELECT COUNT(*) AS total FROM competition_evidence
+                   WHERE guild_id=? AND stat_batch_id=?
+                     AND state IN ('APPROVED','APPLIED')
+                     AND archive_message_id IS NULL""",
+                (guild_id, batch_id),
+            )
+            if failed or int(outstanding["total"] or 0):
+                raise RuntimeError(
+                    f"Evidence archive incomplete; archived={archived}, "
+                    f"failed={failed}."
+                )
+
+        async def refresh_checklist() -> None:
+            automation = self.bot.get_cog("AutomationCog")
+            if not automation:
+                raise RuntimeError("Tournament checklist service is unavailable.")
+            await automation.refresh_tournament_checklist(tournament_id)
+
+        async def refresh_live_center() -> None:
+            live_center = self.bot.get_cog("LiveCenterCog")
+            if not live_center:
+                raise RuntimeError("Live Match Center service is unavailable.")
+            await live_center._refresh(tournament_id)
+
+        await attempt("queue", resolve_queue)
+        await attempt("archive", archive_evidence)
+        await attempt("checklist", refresh_checklist)
+        await attempt("live_center", refresh_live_center)
+
+        try:
+            await self.bot.db.audit(
+                guild_id,
+                actor_id,
+                "automation.post_approval_sync",
+                (
+                    f"batch={batch_id};match={match_id};"
+                    f"tournament={tournament_id};results={results}"
+                ),
+            )
+        except Exception:
+            LOGGER.exception(
+                "Could not audit post-approval sync for stat batch %s",
+                batch_id,
+            )
+        return results
+
+    async def reverse_batch_data(
+        self,
+        batch_id: int,
+        guild_id: int,
+        actor_id: int,
+        reason: str,
+    ) -> tuple[bool, str]:
+        if len(reason.strip()) < 10:
+            return False, "Provide a clear reason of at least 10 characters."
+        batch_preview = await self.bot.db.fetchone(
+            """SELECT tournament_id FROM stat_scan_batches
+               WHERE id=? AND guild_id=? AND status='approved'""",
+            (batch_id, guild_id),
+        )
+        if not batch_preview:
+            return False, "That stat batch is not currently approved."
+        weights = await self._weights(
+            guild_id, batch_preview["tournament_id"]
+        )
+        async with self.bot.db._write_lock:
+            db = self.bot.db.connection
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                batch = await (
+                    await db.execute(
+                        """SELECT * FROM stat_scan_batches
+                           WHERE id=? AND guild_id=? AND status='approved'""",
+                        (batch_id, guild_id),
+                    )
+                ).fetchone()
+                if not batch:
+                    await db.rollback()
+                    return False, "That stat batch is not currently approved."
+                active_apply = await (
+                    await db.execute(
+                        """SELECT a.operation_key
+                           FROM application_idempotency a
+                           WHERE a.guild_id=?
+                             AND a.operation_type='PLAYER_STATS_APPROVAL'
+                             AND a.entity_type='stat_batch'
+                             AND a.entity_id=? AND a.status='APPLIED'
+                           ORDER BY a.completed_at DESC,a.created_at DESC
+                           LIMIT 1""",
+                        (guild_id, batch_id),
+                    )
+                ).fetchone()
+                if not active_apply:
+                    await db.rollback()
+                    return False, (
+                        "No active stat application was found for this approved "
+                        "batch. Staff review is required."
+                    )
+                reverse_count = await (
+                    await db.execute(
+                        """SELECT COUNT(*) AS reversals
+                           FROM application_idempotency
+                           WHERE guild_id=?
+                             AND operation_type='PLAYER_STATS_REVERSAL'
+                             AND entity_type='stat_batch' AND entity_id=?""",
+                        (guild_id, batch_id),
+                    )
+                ).fetchone()
+                operation_key = (
+                    f"stat_batch:{batch_id}:reverse:"
+                    f"v{int(reverse_count['reversals'] or 0) + 1}"
+                )
+                reversal_cursor = await db.execute(
+                    """INSERT INTO stat_ledger_entries(
+                       guild_id,tournament_id,match_id,user_id,team_id,
+                       source_type,source_id,source_row_id,entry_type,
+                       reverses_entry_id,participation_delta,goals_delta,
+                       assists_delta,interceptions_delta,saves_delta,mvps_delta,
+                       operation_key,actor_id,reason,created_at)
+                       SELECT guild_id,tournament_id,match_id,user_id,team_id,
+                              source_type,source_id,source_row_id,'REVERSE',id,
+                              -participation_delta,-goals_delta,-assists_delta,
+                              -interceptions_delta,-saves_delta,-mvps_delta,
+                              ?,?,?,?
+                       FROM stat_ledger_entries original
+                       WHERE source_type='stat_batch' AND source_id=?
+                         AND entry_type='APPLY'
+                         AND operation_key=?
+                         AND NOT EXISTS (
+                           SELECT 1 FROM stat_ledger_entries reversal
+                           WHERE reversal.reverses_entry_id=original.id
+                         )""",
+                    (
+                        operation_key, actor_id, reason[:1000], utc_now(),
+                        batch_id, active_apply["operation_key"],
+                    ),
+                )
+                if reversal_cursor.rowcount <= 0:
+                    raise RuntimeError(
+                        "No reversible ledger rows were found. Nothing changed."
+                    )
+                await self._rebuild_match_from_ledger(
+                    db, guild_id, batch["match_id"]
+                )
+                await self._rebuild_event_totals_in_transaction(
+                    db,
+                    guild_id,
+                    batch["tournament_id"],
+                    actor_id,
+                    weights,
+                )
+                await db.execute(
+                    """UPDATE stat_scan_batches SET status='reversed',
+                       reviewed_by=?,review_note=?,reviewed_at=?
+                       WHERE id=?""",
+                    (actor_id, reason[:500], utc_now(), batch_id),
+                )
+                await db.execute(
+                    """UPDATE application_idempotency
+                       SET status='REVERSED',reversed_at=?
+                       WHERE operation_key=?""",
+                    (utc_now(), active_apply["operation_key"]),
+                )
+                await db.execute(
+                    """INSERT INTO application_idempotency(
+                       operation_key,guild_id,operation_type,entity_type,
+                       entity_id,status,result_payload,actor_id,created_at,
+                       completed_at)
+                       VALUES(?,?, 'PLAYER_STATS_REVERSAL','stat_batch',?,
+                              'APPLIED',?, ?,?,?)""",
+                    (
+                        operation_key, guild_id, batch_id,
+                        json.dumps({"reason": reason[:1000]}),
+                        actor_id, utc_now(), utc_now(),
+                    ),
+                )
+                await db.execute(
+                    """UPDATE competition_evidence
+                       SET state='NEEDS_REVIEW',
+                           quarantine_reasons='["INCOMPLETE_PACKAGE"]',
+                           updated_at=? WHERE stat_batch_id=?
+                         AND state NOT IN ('DUPLICATE','REJECTED','VOID')""",
+                    (utc_now(), batch_id),
+                )
+                await db.execute(
+                    """INSERT INTO audit_log(
+                       guild_id,actor_id,action,details,created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        guild_id, actor_id, "stat_scan.approval_reversed",
+                        f"batch={batch_id};reason={reason[:300]}", utc_now(),
+                    ),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+        return True, "↩️ Approval undone. Evidence and history were preserved."
+
+    @scan.command(
+        name="undo-approval",
+        description="Undo one approved stat batch without deleting its history.",
+    )
+    async def undo_approval(
+        self,
+        interaction: discord.Interaction,
+        batch_id: int,
+        reason: str,
+        confirmation: str,
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        if confirmation.strip().upper() != f"UNDO BATCH {batch_id}":
+            await interaction.response.send_message(
+                f"Confirmation must be `UNDO BATCH {batch_id}`.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        success, message = await self.reverse_batch_data(
+            batch_id, interaction.guild_id, interaction.user.id, reason
+        )
+        await interaction.followup.send(message, ephemeral=True)
 
     @scan.command(name="approve", description="Approve one complete screenshot batch and update all player totals.")
     @serialized("_approval_lock")

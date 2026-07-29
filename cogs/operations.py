@@ -6,7 +6,9 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_match_participant, require_staff, require_commissioner
+from config import settings
 from database import utc_now
+from server_architecture import channel_id
 
 GOLD = discord.Color.from_rgb(245, 183, 39)
 STATES = ("draft", "registration", "scheduled", "checkin", "live", "review", "completed", "cancelled")
@@ -174,6 +176,482 @@ class OperationsCog(commands.Cog):
         checks.append((bool(__import__('config').settings.openai_api_key),"Screenshot-stat API"))
         text="\n".join(("✅" if ok else "❌")+" "+label for ok,label in checks)
         await interaction.response.send_message(embed=card("Production Preflight",text),ephemeral=True)
+
+    @operations.command(
+        name="evidence-preflight",
+        description="Verify automatic screenshot intake without changing official data.",
+    )
+    async def evidence_preflight(
+        self, interaction: discord.Interaction
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        checks: list[tuple[bool, str]] = []
+
+        integrity = await self.bot.db.fetchone("PRAGMA quick_check")
+        integrity_value = integrity[0] if integrity else "unavailable"
+        checks.append(
+            (integrity_value == "ok", f"Database integrity: {integrity_value}")
+        )
+        migration = await self.bot.db.fetchone(
+            "SELECT COALESCE(MAX(version),0) version FROM schema_migrations"
+        )
+        migration_version = int(migration["version"] or 0)
+        checks.append(
+            (
+                migration_version >= 39,
+                f"Evidence migration: v{migration_version} (requires v39+)",
+            )
+        )
+
+        required_tables = (
+            "competition_evidence",
+            "ladder_evidence_packages",
+            "ladder_evidence_items",
+            "ladder_evidence_events",
+            "evidence_route_prompts",
+            "evidence_queue_alerts",
+        )
+        for table in required_tables:
+            exists = await self.bot.db.fetchone(
+                """SELECT 1 FROM sqlite_master
+                   WHERE type='table' AND name=?""",
+                (table,),
+            )
+            checks.append((bool(exists), f"Table ready: {table}"))
+
+        duplicate_hashes = await self.bot.db.fetchone(
+            """SELECT COUNT(*) total FROM (
+                   SELECT content_hash
+                   FROM competition_evidence
+                   WHERE content_hash IS NOT NULL
+                     AND state NOT IN ('REJECTED','VOID')
+                   GROUP BY content_hash HAVING COUNT(*) > 1
+               )"""
+        )
+        duplicate_total = int(duplicate_hashes["total"] or 0)
+        checks.append(
+            (
+                duplicate_total == 0,
+                f"Active duplicate evidence hashes: {duplicate_total}",
+            )
+        )
+        malformed_packages = await self.bot.db.fetchone(
+            """SELECT COUNT(*) total
+               FROM ladder_evidence_packages p
+               WHERE p.active=1 AND p.status='pending'
+                 AND (
+                   SELECT COUNT(*) FROM ladder_evidence_items i
+                   WHERE i.package_id=p.id
+                 ) != (p.challenger_score+p.defender_score)"""
+        )
+        malformed_total = int(malformed_packages["total"] or 0)
+        checks.append(
+            (
+                malformed_total == 0,
+                f"Malformed pending ladder packages: {malformed_total}",
+            )
+        )
+
+        async def channel_check(label: str, target_id: int) -> None:
+            target = guild.get_channel(target_id) if guild else None
+            if target is None:
+                try:
+                    target = await self.bot.fetch_channel(target_id)
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    target = None
+            if target is None or guild is None or guild.me is None:
+                checks.append((False, f"{label}: channel unavailable"))
+                return
+            permissions = target.permissions_for(guild.me)
+            ready = (
+                permissions.view_channel
+                and permissions.send_messages
+                and permissions.read_message_history
+                and permissions.embed_links
+                and permissions.attach_files
+            )
+            checks.append(
+                (
+                    ready,
+                    f"{label}: "
+                    + ("permissions ready" if ready else "permissions missing"),
+                )
+            )
+
+        await channel_check(
+            "Screenshot intake", channel_id("submit_results")
+        )
+        await channel_check(
+            "Staff review", channel_id("commissioner_review")
+        )
+        archive_setting = await self.bot.db.get_setting(
+            interaction.guild_id, "match_log_channel_id"
+        )
+        archive_id = (
+            int(archive_setting)
+            if archive_setting and str(archive_setting).isdigit()
+            else channel_id("commissioner_review")
+        )
+        await channel_check("Evidence archive", archive_id)
+        checks.append(
+            (
+                bool(archive_setting),
+                "Dedicated archive route: "
+                + ("configured" if archive_setting else "using review fallback"),
+            )
+        )
+
+        scanner = self.bot.get_cog("StatScannerCog")
+        top25 = self.bot.get_cog("Top25Cog")
+        checks.append(
+            (scanner is not None, "Automatic screenshot router loaded")
+        )
+        checks.append(
+            (top25 is not None, "Ladder approval controller loaded")
+        )
+        checks.append(
+            (
+                bool(settings.openai_api_key),
+                "Screenshot extraction API: "
+                + ("configured" if settings.openai_api_key else "missing"),
+            )
+        )
+
+        live_challenges = await self.bot.db.fetchone(
+            "SELECT COUNT(*) total FROM challenges WHERE status='live'"
+        )
+        pending_packages = await self.bot.db.fetchone(
+            """SELECT COUNT(*) total FROM ladder_evidence_packages
+               WHERE active=1 AND status='pending'"""
+        )
+        failures = [label for ok, label in checks if not ok]
+        embed = card(
+            "Automatic Evidence Preflight",
+            (
+                "No matches, statistics, standings, or ranks were changed.\n\n"
+                + "\n".join(
+                    f"{'✅' if ok else '❌'} {label}"
+                    for ok, label in checks
+                )
+            )[:3900],
+        )
+        embed.color = (
+            discord.Color.green()
+            if not failures
+            else discord.Color.orange()
+        )
+        embed.add_field(
+            name="Current queue",
+            value=(
+                f"Live ladder challenges: "
+                f"**{int(live_challenges['total'] or 0)}**\n"
+                f"Pending ladder evidence: "
+                f"**{int(pending_packages['total'] or 0)}**"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Verdict",
+            value=(
+                "✅ Ready for a private live submission test."
+                if not failures
+                else f"⚠️ Resolve **{len(failures)}** failed check(s) first."
+            ),
+            inline=False,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @operations.command(
+        name="evidence-rehearsal",
+        description="Rehearse every automatic evidence route without changing data.",
+    )
+    async def evidence_rehearsal(
+        self, interaction: discord.Interaction
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        scanner = self.bot.get_cog("StatScannerCog")
+        top25 = self.bot.get_cog("Top25Cog")
+        cases: list[tuple[bool, str, str]] = []
+
+        if scanner is None:
+            cases.append(
+                (False, "Router load", "StatScannerCog is unavailable")
+            )
+        else:
+            two = scanner.automatic_ladder_outcomes(2)
+            three = scanner.automatic_ladder_outcomes(3)
+            one = scanner.automatic_ladder_outcomes(1)
+            four = scanner.automatic_ladder_outcomes(4)
+            cases.extend(
+                (
+                    (
+                        two == (
+                            ("Challenger won 2-0", "2-0"),
+                            ("Defender won 2-0", "0-2"),
+                        ),
+                        "Two screenshots",
+                        "offers the two valid 2-0 outcomes",
+                    ),
+                    (
+                        three == (
+                            ("Challenger won 2-1", "2-1"),
+                            ("Defender won 2-1", "1-2"),
+                        ),
+                        "Three screenshots",
+                        "offers the two valid 2-1 outcomes",
+                    ),
+                    (
+                        not one and not four,
+                        "Invalid package size",
+                        "one or four screenshots cannot produce winner buttons",
+                    ),
+                    (
+                        hasattr(scanner, "_process_challenge_evidence"),
+                        "Ladder isolation",
+                        "challenge evidence has a dedicated processor",
+                    ),
+                    (
+                        hasattr(scanner, "_unique_images"),
+                        "Duplicate defense",
+                        "content and visual duplicate checks are loaded",
+                    ),
+                )
+            )
+
+        cases.append(
+            (
+                top25 is not None
+                and hasattr(top25, "review_ladder_evidence"),
+                "Staff approval",
+                "ladder evidence requires the review controller",
+            )
+        )
+        prompt_table = await self.bot.db.fetchone(
+            """SELECT 1 FROM sqlite_master
+               WHERE type='table' AND name='evidence_route_prompts'"""
+        )
+        cases.append(
+            (
+                bool(prompt_table),
+                "Restart recovery",
+                "pending routing buttons are database-backed",
+            )
+        )
+        cases.append(
+            (
+                scanner is not None
+                and scanner.evidence_queue_watchdog.is_running(),
+                "Queue watchdog",
+                "stalled evidence is monitored automatically",
+            )
+        )
+        archive_setting = await self.bot.db.get_setting(
+            interaction.guild_id, "match_log_channel_id"
+        )
+        cases.append(
+            (
+                bool(archive_setting),
+                "Immutable archive",
+                (
+                    f"configured as <#{archive_setting}>"
+                    if archive_setting
+                    else "no dedicated archive is configured"
+                ),
+            )
+        )
+        duplicate_hashes = await self.bot.db.fetchone(
+            """SELECT COUNT(*) total FROM (
+                   SELECT content_hash
+                   FROM competition_evidence
+                   WHERE content_hash IS NOT NULL
+                     AND state NOT IN ('REJECTED','VOID')
+                   GROUP BY content_hash HAVING COUNT(*) > 1
+               )"""
+        )
+        duplicate_total = int(duplicate_hashes["total"] or 0)
+        cases.append(
+            (
+                duplicate_total == 0,
+                "Existing evidence uniqueness",
+                f"{duplicate_total} active duplicate hash group(s)",
+            )
+        )
+        live_challenges = await self.bot.db.fetchall(
+            """SELECT id,challenger_id,defender_id
+               FROM challenges
+               WHERE guild_id=? AND status='live'
+               ORDER BY id LIMIT 10""",
+            (interaction.guild_id,),
+        )
+        active_events = await self.bot.db.fetchone(
+            """SELECT COUNT(*) total FROM tournaments
+               WHERE guild_id=?
+                 AND status NOT IN ('completed','cancelled','archived')""",
+            (interaction.guild_id,),
+        )
+
+        passed = all(ok for ok, _, _ in cases)
+        lines = [
+            f"{'✅' if ok else '❌'} **{name}** — {detail}"
+            for ok, name, detail in cases
+        ]
+        embed = card(
+            "Automatic Evidence Rehearsal",
+            (
+                "Synthetic routing contract executed. No database rows, "
+                "scores, statistics, standings, or ranks were changed.\n\n"
+                + "\n".join(lines)
+            )[:3900],
+        )
+        embed.color = (
+            discord.Color.green() if passed else discord.Color.orange()
+        )
+        embed.add_field(
+            name="Live conditions",
+            value=(
+                f"Active events: **{int(active_events['total'] or 0)}**\n"
+                f"Live ladder challenges: **{len(live_challenges)}**"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Expected player experience",
+            value=(
+                "Upload 2 or 3 screenshots together → bot identifies the route "
+                "→ player chooses one winner button only when necessary → staff "
+                "approves → evidence archives → official totals update once."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Verdict",
+            value=(
+                "✅ Workflow contract passed."
+                if passed
+                else "⚠️ At least one workflow contract failed."
+            ),
+            inline=False,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @operations.command(
+        name="evidence-queue",
+        description="Show pending screenshot choices, reviews, and alerts.",
+    )
+    async def evidence_queue(
+        self, interaction: discord.Interaction
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        prompts = await self.bot.db.fetchall(
+            """SELECT * FROM evidence_route_prompts
+               WHERE status='pending' ORDER BY created_at LIMIT 10"""
+        )
+        packages = await self.bot.db.fetchall(
+            """SELECT p.*,c.challenger_id,c.defender_id
+               FROM ladder_evidence_packages p
+               JOIN challenges c ON c.id=p.challenge_id
+               WHERE p.active=1 AND p.status='pending'
+            ORDER BY p.created_at LIMIT 10"""
+        )
+        batches = await self.bot.db.fetchall(
+            """SELECT id,match_id FROM stat_scan_batches
+               WHERE guild_id=? AND status='pending'
+               ORDER BY created_at LIMIT 10""",
+            (interaction.guild_id,),
+        )
+        unarchived = await self.bot.db.fetchall(
+            """SELECT id,match_id FROM competition_evidence
+               WHERE guild_id=? AND competition_type='tournament'
+                 AND state IN ('APPROVED','APPLIED')
+                 AND archive_message_id IS NULL
+               ORDER BY updated_at LIMIT 10""",
+            (interaction.guild_id,),
+        )
+        alerts = await self.bot.db.fetchall(
+            """SELECT * FROM evidence_queue_alerts
+               WHERE guild_id=? AND resolved_at IS NULL
+               ORDER BY created_at LIMIT 20""",
+            (interaction.guild_id,),
+        )
+        prompt_lines = [
+            (
+                f"• Challenge **#{row['challenge_id']}** — "
+                f"[open submission](https://discord.com/channels/"
+                f"{row['guild_id']}/{row['source_channel_id']}/"
+                f"{row['source_message_id']})"
+            )
+            for row in prompts
+        ]
+        package_lines = [
+            (
+                f"• **P{row['id']}** · Challenge #{row['challenge_id']} · "
+                f"<@{row['challenger_id']}> "
+                f"{row['challenger_score']}–{row['defender_score']} "
+                f"<@{row['defender_id']}>"
+            )
+            for row in packages
+        ]
+        batch_lines = [
+            f"• **B{row['id']}** · Tournament Match #{row['match_id']}"
+            for row in batches
+        ]
+        archive_lines = [
+            f"• Evidence **#{row['id']}** · Match #{row['match_id']}"
+            for row in unarchived
+        ]
+        embed = card(
+            "Evidence Queue",
+            "One read-only view of unfinished automatic screenshot work.",
+        )
+        embed.add_field(
+            name=f"Player choices waiting — {len(prompts)}",
+            value="\n".join(prompt_lines)[:1024] or "✅ None",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Ladder approvals waiting — {len(packages)}",
+            value="\n".join(package_lines)[:1024] or "✅ None",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Tournament stat reviews — {len(batches)}",
+            value="\n".join(batch_lines)[:1024] or "✅ None",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Archive retries — {len(unarchived)}",
+            value="\n".join(archive_lines)[:1024] or "✅ None",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"Open automatic alerts — {len(alerts)}",
+            value=(
+                "\n".join(
+                    f"• {row['subject_type']} `{row['subject_id']}`"
+                    for row in alerts
+                )[:1024]
+                or "✅ None"
+            ),
+            inline=False,
+        )
+        embed.set_footer(
+            text=(
+                "Automatic monitor: player choice after 15m • "
+                "staff review after 30m • no repeated alerts"
+            )
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @operations.command(name="rehearse", description="Run a non-destructive workflow rehearsal report.")
     async def rehearse(self, interaction: discord.Interaction, tournament_id: int):

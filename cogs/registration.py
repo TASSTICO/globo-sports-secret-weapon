@@ -48,6 +48,12 @@ class RegistrationCog(commands.Cog):
 
     @serialized("_registration_lock")
     async def register_user(self, interaction: discord.Interaction, tournament_id: int):
+        onboarding = self.bot.get_cog("PlayerCardOnboardingCog")
+        if (
+            onboarding
+            and not await onboarding.require_competition_eligibility(interaction)
+        ):
+            return
         event = await self.bot.db.fetchone(
             "SELECT * FROM tournaments WHERE id=? AND guild_id=?",
             (tournament_id, interaction.guild_id),

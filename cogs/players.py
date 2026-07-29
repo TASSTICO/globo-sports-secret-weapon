@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -14,6 +16,153 @@ class PlayerCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._role_cleanup_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+    @commands.Cog.listener()
+    async def on_member_update(
+        self, before: discord.Member, after: discord.Member
+    ) -> None:
+        """Make each player-card role category mutually exclusive.
+
+        Discord Onboarding and reaction-role bots add the new selection but do
+        not consistently remove the previous one. The newest added role wins;
+        unrelated roles are never touched.
+        """
+        if after.bot:
+            return
+        before_ids = {role.id for role in before.roles}
+        added = [role for role in after.roles if role.id not in before_ids]
+        if not added:
+            return
+
+        from cogs.setup import category_for
+
+        configured_rows = await self.bot.db.fetchall(
+            """SELECT role_id,category FROM role_config
+               WHERE guild_id=?""",
+            (after.guild.id,),
+        )
+        configured_categories = {
+            int(row["role_id"]): row["category"]
+            for row in configured_rows
+        }
+
+        def role_category(role: discord.Role) -> str | None:
+            # Configured Discord role IDs are authoritative. Name inference is
+            # retained only for newly created roles that staff have not scanned.
+            return configured_categories.get(role.id) or category_for(role.name)
+
+        added_by_category: dict[str, list[discord.Role]] = {}
+        for role in added:
+            category = role_category(role)
+            if category in {
+                "position", "playstyle", "ego", "primary_strength"
+            }:
+                added_by_category.setdefault(category, []).append(role)
+        if not added_by_category:
+            return
+
+        bot_member = after.guild.me
+        if (
+            not bot_member
+            or not bot_member.guild_permissions.manage_roles
+        ):
+            return
+
+        key = (after.guild.id, after.id)
+        lock = self._role_cleanup_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            removals: list[discord.Role] = []
+            ambiguous: list[str] = []
+            for category, new_roles in added_by_category.items():
+                category_roles = [
+                    role for role in after.roles
+                    if role_category(role) == category
+                ]
+                if len(new_roles) == 1:
+                    # A deliberate single replacement: the newest role wins.
+                    selected = new_roles[0]
+                    removals.extend(
+                        role for role in category_roles if role.id != selected.id
+                    )
+                else:
+                    # Onboarding added several answers simultaneously. Discord
+                    # provides no click order, so never guess which one to keep.
+                    old_roles = [
+                        role for role in before.roles
+                        if role_category(role) == category
+                    ]
+                    keep_id = old_roles[0].id if len(old_roles) == 1 else None
+                    removals.extend(
+                        role for role in category_roles if role.id != keep_id
+                    )
+                    ambiguous.append(category)
+
+            editable = [
+                role for role in removals
+                if not role.managed and role < bot_member.top_role
+            ]
+            editable = list({role.id: role for role in editable}.values())
+            blocked = [
+                role for role in removals if role.id not in {r.id for r in editable}
+            ]
+            if editable:
+                try:
+                    await after.remove_roles(
+                        *editable,
+                        reason="Globo Sports: one player-card choice per category",
+                    )
+                    await self.bot.db.audit(
+                        after.guild.id,
+                        after.id,
+                        "player_roles.exclusivity_enforced",
+                        "removed=" + ",".join(str(role.id) for role in editable),
+                    )
+                except discord.HTTPException:
+                    blocked.extend(editable)
+
+            if ambiguous:
+                labels = {
+                    "position": "Position",
+                    "ego": "Ego Profile",
+                    "playstyle": "Playstyle",
+                    "primary_strength": "Primary Strength",
+                }
+                links = {
+                    "playstyle": (
+                        "https://discord.com/channels/1513600555690234030/"
+                        "1520604097336574055"
+                    ),
+                    "primary_strength": (
+                        "https://discord.com/channels/1513600555690234030/"
+                        "1522807902275108914"
+                    ),
+                }
+                lines = []
+                for category in ambiguous:
+                    line = f"• **{labels[category]}** — select exactly one"
+                    if category in links:
+                        line += f": {links[category]}"
+                    lines.append(line)
+                try:
+                    await after.send(
+                        "⚠️ **Your Globo Sports role selection included multiple "
+                        "answers in one category.** I removed the ambiguous choices "
+                        "instead of guessing.\n\n"
+                        + "\n".join(lines)
+                        + "\n\nFor Position or Ego Profile, reopen Server "
+                        "Onboarding. Then return to Player Card Studio."
+                    )
+                except discord.HTTPException:
+                    pass
+
+            if blocked:
+                await self.bot.db.audit(
+                    after.guild.id,
+                    after.id,
+                    "player_roles.exclusivity_blocked",
+                    "unmanageable=" + ",".join(str(role.id) for role in blocked),
+                )
 
     async def role_summary(self, member: discord.Member) -> dict[str, list[str]]:
         from cogs.setup import category_for
@@ -45,18 +194,12 @@ class PlayerCog(commands.Cog):
             if role.is_default():
                 continue
 
-            # Prefer the member's live Discord role name. This prevents stale
-            # scan data or visually similar reaction emojis from causing a
-            # correctly named role to be rejected or placed in the wrong
-            # category. Saved role IDs remain a fallback for legacy roles.
-            live_category = category_for(role.name)
-            if live_category:
-                category = live_category
-                name = role.name
-            elif role.id in by_id:
+            # Configured Discord IDs are authoritative. Name inference exists
+            # only as a compatibility fallback for roles not scanned yet.
+            if role.id in by_id:
                 category, name = by_id[role.id]
             else:
-                category = None
+                category = category_for(role.name)
                 name = role.name
 
             if category:
@@ -198,10 +341,40 @@ class PlayerCog(commands.Cog):
             ephemeral=True,
         )
 
-    @player.command(name="eligibility", description="Check the four required role categories.")
+    @player.command(name="eligibility", description="Check all five competition eligibility steps.")
     async def eligibility(self, interaction: discord.Interaction, member: discord.Member | None = None):
         member = member or interaction.user
         if not isinstance(member, discord.Member):
+            return
+        onboarding = self.bot.get_cog("PlayerCardOnboardingCog")
+        if onboarding:
+            result = await onboarding.competition_eligibility(member)
+            steps = result["steps"]
+            names = {
+                "position": "📍 Position",
+                "ego": "🔥 Ego Profile",
+                "playstyle": "🧬 Playstyle",
+                "primary_strength": "🎯 Primary Strength",
+                "player_card": "🪪 Published Player Card",
+            }
+            lines = [
+                f"{'✅' if complete else '❌'} {names[key]}"
+                for key, complete in steps.items()
+            ]
+            lines.append(
+                f"{'✅' if result['has_cardholder'] else '❌'} 🪪 Cardholder access"
+            )
+            lines.append(
+                f"{'✅' if result['has_verified'] else '❌'} 🟢 Verified Player access"
+            )
+            await interaction.response.send_message(
+                (
+                    "🏆 **Competition eligible**\n" if result["eligible"]
+                    else "🔒 **Onboarding incomplete**\n"
+                )
+                + "\n".join(lines),
+                ephemeral=True,
+            )
             return
         roles = await self.role_summary(member)
         missing = [name.replace("_", " ").title() for name in ("position","playstyle","ego","primary_strength") if len(roles.get(name, [])) != 1]

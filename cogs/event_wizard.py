@@ -13,7 +13,7 @@ from database import utc_now
 
 
 VALID_MODES = {"1v1": 1, "3v3": 3, "5v5": 5}
-VALID_FORMATS = {"round_robin", "single_elimination", "double_elimination", "draft"}
+VALID_FORMATS = {"round_robin", "single_elimination", "draft"}
 
 
 def discord_time(value: str | None, style: str = "F") -> str:

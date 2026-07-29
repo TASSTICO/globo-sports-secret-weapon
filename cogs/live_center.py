@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime
 import json
 import logging
+from pathlib import Path
 import re
 from zoneinfo import ZoneInfo
 
@@ -16,11 +17,18 @@ from config import settings
 from database import utc_now
 from server_architecture import channel_id
 
-DEFAULT_MATCH_REVIEW_CHANNEL_ID = channel_id("staff_feed")
+DEFAULT_MATCH_REVIEW_CHANNEL_ID = channel_id("commissioner_review")
 MATCH_RESULTS_CHANNEL_ID = channel_id("submit_results")
 DEFAULT_MATCH_LOG_CHANNEL_ID = channel_id("commissioner_review")
 AUTO_LIVE_EVENT_ID = 1
 AUTO_LIVE_CHANNEL_ID = channel_id("live_match_center")
+LIVE_HISTORY_FORUM_ID = channel_id("rankings_library")
+LIVE_HISTORY_COVER = (
+    Path(__file__).resolve().parent.parent
+    / "assets"
+    / "forum-covers"
+    / "top25-rankings-library.png"
+)
 AUTO_LIVE_PUBLISH_AT = datetime(
     2026, 7, 24, 21, 0, tzinfo=ZoneInfo("America/New_York")
 )
@@ -255,6 +263,7 @@ class LiveCenterCog(commands.Cog):
     async def publish_or_refresh(
         self, tournament_id: int, channel: discord.TextChannel
     ) -> tuple[discord.Message, bool]:
+        await self._archive_previous_live_boards(tournament_id, channel)
         row = await self.bot.db.fetchone(
             "SELECT * FROM live_match_centers WHERE tournament_id=?",
             (tournament_id,),
@@ -285,6 +294,173 @@ class LiveCenterCog(commands.Cog):
             (tournament_id, channel.id, message.id, utc_now()),
         )
         return message, created
+
+    async def _archive_previous_live_boards(
+        self,
+        tournament_id: int,
+        live_channel: discord.TextChannel,
+    ) -> int:
+        """Archive verified snapshots before removing superseded live boards."""
+        rows = await self.bot.db.fetchall(
+            """SELECT l.*,t.name tournament_name,t.guild_id
+               FROM live_match_centers l
+               JOIN tournaments t ON t.id=l.tournament_id
+               WHERE l.channel_id=? AND l.message_id IS NOT NULL
+                 AND l.tournament_id<>?
+               ORDER BY l.tournament_id""",
+            (live_channel.id, tournament_id),
+        )
+        if not rows:
+            return 0
+        destination = live_channel.guild.get_channel(LIVE_HISTORY_FORUM_ID)
+        if destination is None:
+            try:
+                destination = await live_channel.guild.fetch_channel(
+                    LIVE_HISTORY_FORUM_ID
+                )
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                destination = None
+        if not isinstance(destination, discord.ForumChannel):
+            raise RuntimeError(
+                "The Rankings Archive forum is unavailable; the previous "
+                "live board was preserved."
+            )
+
+        archived_count = 0
+        for row in rows:
+            setting_key = f"live_board_archive_thread_{row['tournament_id']}"
+            archived_thread_id = await self.bot.db.get_setting(
+                row["guild_id"],
+                setting_key,
+            )
+            archived_thread = None
+            if archived_thread_id and archived_thread_id.isdigit():
+                try:
+                    archived_thread = await live_channel.guild.fetch_channel(
+                        int(archived_thread_id)
+                    )
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                ):
+                    archived_thread = None
+            try:
+                source = await live_channel.fetch_message(int(row["message_id"]))
+            except discord.NotFound:
+                await self.bot.db.execute(
+                    """UPDATE live_match_centers
+                       SET channel_id=NULL,message_id=NULL,updated_at=?
+                       WHERE tournament_id=?""",
+                    (utc_now(), row["tournament_id"]),
+                )
+                continue
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                raise RuntimeError(
+                    "The previous live board could not be read and was preserved."
+                ) from exc
+
+            if archived_thread is None:
+                if not source.embeds:
+                    raise RuntimeError(
+                        "The previous live board has no embed and was preserved."
+                    )
+                snapshot = discord.Embed.from_dict(source.embeds[0].to_dict())
+                snapshot.title = (
+                    f"📚 {row['tournament_name']} — FINAL LIVE BOARD"
+                )
+                snapshot.add_field(
+                    name="📁 Permanent Event Snapshot",
+                    value=(
+                        "Archived automatically when the next event’s live "
+                        "scoreboard was published."
+                    ),
+                    inline=False,
+                )
+                snapshot.set_footer(
+                    text=(
+                        f"Globo Sports • Event ID {row['tournament_id']} • "
+                        f"Archived {utc_now()}"
+                    )
+                )
+                options: dict[str, object] = {
+                    "name": (
+                        f"📚 {row['tournament_name']} — Live Board Archive"
+                    )[:100],
+                    "embed": snapshot,
+                    "reason": "Automatic Globo Sports live-board rollover",
+                }
+                if LIVE_HISTORY_COVER.is_file():
+                    snapshot.set_image(
+                        url="attachment://top25-rankings-library.png"
+                    )
+                    options["file"] = discord.File(
+                        LIVE_HISTORY_COVER,
+                        filename="top25-rankings-library.png",
+                        description=(
+                            f"{row['tournament_name']} final live board archive."
+                        ),
+                    )
+                created = await destination.create_thread(**options)
+                archived_thread = created.thread
+                if not created.message.embeds:
+                    try:
+                        await archived_thread.delete()
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+                    raise RuntimeError(
+                        "The archived board could not be verified; the live "
+                        "source was preserved."
+                    )
+                await self.bot.db.set_setting(
+                    row["guild_id"],
+                    setting_key,
+                    str(archived_thread.id),
+                )
+
+            try:
+                await source.unpin(reason="Moved to permanent event archive")
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+            ):
+                pass
+            try:
+                if not self.bot.user or source.author.id != self.bot.user.id:
+                    raise RuntimeError(
+                        "The previous live board was not authored by this bot."
+                    )
+                await source.delete()
+            except discord.NotFound:
+                pass
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                raise RuntimeError(
+                    "The board was archived, but its old live message could "
+                    "not be removed."
+                ) from exc
+            await self.bot.db.execute(
+                """UPDATE live_match_centers
+                   SET channel_id=NULL,message_id=NULL,updated_at=?
+                   WHERE tournament_id=?""",
+                (utc_now(), row["tournament_id"]),
+            )
+            await self.bot.db.audit(
+                row["guild_id"],
+                self.bot.user.id if self.bot.user else 0,
+                "live_center.board_archived",
+                (
+                    f"event={row['tournament_id']};"
+                    f"thread={archived_thread.id};"
+                    f"source_message={row['message_id']}"
+                ),
+            )
+            archived_count += 1
+        return archived_count
 
     async def _refresh(self, tournament_id: int) -> None:
         row = await self.bot.db.fetchone("SELECT * FROM live_match_centers WHERE tournament_id=?", (tournament_id,))
@@ -795,6 +971,18 @@ class LiveCenterCog(commands.Cog):
                 row["match_id"], utc_now(),
             ),
         )
+        await self.bot.db.execute(
+            """UPDATE competition_evidence
+               SET state='ARCHIVED',archive_channel_id=?,
+                   archive_message_id=?,archived_at=?,updated_at=?,
+                   quarantine_reasons='[]'
+               WHERE source_message_id=?
+                 AND state NOT IN ('DUPLICATE','REJECTED','VOID')""",
+            (
+                channel.id, archived.id, utc_now(), utc_now(),
+                row["source_message_id"],
+            ),
+        )
         try:
             await original.delete(
                 reason=f"Evidence safely archived as submission {submission_id}"
@@ -813,6 +1001,25 @@ class LiveCenterCog(commands.Cog):
         score2: int | None = None,
         note: str = "",
     ) -> tuple[bool, str, int | None]:
+        decision = decision.casefold()
+        operation_key = (
+            f"result_submission:{submission_id}:{decision}:apply:v1"
+        )
+        previous = await self.bot.db.fetchone(
+            """SELECT result_payload FROM application_idempotency
+               WHERE operation_key=? AND status='APPLIED'""",
+            (operation_key,),
+        )
+        if previous:
+            payload = json.loads(previous["result_payload"] or "{}")
+            return (
+                True,
+                payload.get(
+                    "message",
+                    f"Submission `{submission_id}` was already handled.",
+                ),
+                payload.get("tournament_id"),
+            )
         row = await self.bot.db.fetchone(
             """SELECT s.*,m.best_of,m.tournament_id,t.guild_id
                FROM scoreboard_submissions s
@@ -821,7 +1028,6 @@ class LiveCenterCog(commands.Cog):
                WHERE s.id=? AND s.status='pending'""",
             (submission_id,),
         )
-        decision = decision.casefold()
         if not row or decision not in {"approve", "reject"}:
             return False, "This submission was already handled or no longer exists.", None
         score1 = row["extracted_team1_score"] if score1 is None else score1
@@ -840,36 +1046,106 @@ class LiveCenterCog(commands.Cog):
                 row["tournament_id"],
             )
         status = "approved" if decision == "approve" else "rejected"
-        await self.bot.db.execute(
-            """UPDATE scoreboard_submissions SET status=?,
-               extracted_team1_score=?,extracted_team2_score=?,reviewed_by=?,
-               review_note=?,reviewed_at=? WHERE id=?""",
-            (
-                status, score1, score2, reviewer_id,
-                note[:500], utc_now(), submission_id,
-            ),
-        )
-        if decision == "approve":
-            await self.bot.db.execute(
-                """UPDATE matches SET team1_score=?,team2_score=?,
-                   status='completed',approved_by=? WHERE id=?""",
-                (score1, score2, reviewer_id, row["match_id"]),
-            )
-        else:
-            await self.bot.db.execute(
-                "UPDATE matches SET status='scheduled' WHERE id=?", (row["match_id"],)
-            )
-        await self.bot.db.audit(
-            row["guild_id"], reviewer_id, f"scoreboard.{status}",
-            f"submission={submission_id}; note={note[:200]}",
-        )
+        result_message = f"Submission `{submission_id}` {status}."
+        async with self.bot.db._write_lock:
+            db = self.bot.db.connection
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute(
+                    """INSERT INTO application_idempotency(
+                       operation_key,guild_id,operation_type,entity_type,
+                       entity_id,status,actor_id,created_at)
+                       VALUES(?,?,?,?,?,'STARTED',?,?)
+                       ON CONFLICT(operation_key) DO UPDATE SET
+                       actor_id=excluded.actor_id,status='STARTED'""",
+                    (
+                        operation_key, row["guild_id"], "RESULT_APPROVAL",
+                        "scoreboard_submission", submission_id,
+                        reviewer_id, utc_now(),
+                    ),
+                )
+                cursor = await db.execute(
+                    """UPDATE scoreboard_submissions SET status=?,
+                       extracted_team1_score=?,extracted_team2_score=?,
+                       reviewed_by=?,review_note=?,reviewed_at=?
+                       WHERE id=? AND status='pending'""",
+                    (
+                        status, score1, score2, reviewer_id,
+                        note[:500], utc_now(), submission_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "The result changed before approval completed."
+                    )
+                if decision == "approve":
+                    await db.execute(
+                        """UPDATE matches SET team1_score=?,team2_score=?,
+                           status='completed',approved_by=? WHERE id=?""",
+                        (score1, score2, reviewer_id, row["match_id"]),
+                    )
+                    await db.execute(
+                        """UPDATE competition_evidence
+                           SET state='APPROVED',approved_by=?,approved_at=?,
+                               updated_at=?
+                           WHERE result_submission_id=?
+                             AND state NOT IN ('DUPLICATE','REJECTED','VOID')""",
+                        (
+                            reviewer_id, utc_now(), utc_now(), submission_id,
+                        ),
+                    )
+                else:
+                    await db.execute(
+                        "UPDATE matches SET status='scheduled' WHERE id=?",
+                        (row["match_id"],),
+                    )
+                    await db.execute(
+                        """UPDATE competition_evidence
+                           SET state='REJECTED',approved_by=?,approved_at=?,
+                               updated_at=?
+                           WHERE result_submission_id=?
+                             AND state NOT IN ('DUPLICATE','VOID')""",
+                        (
+                            reviewer_id, utc_now(), utc_now(), submission_id,
+                        ),
+                    )
+                payload = json.dumps(
+                    {
+                        "message": result_message,
+                        "submission_id": submission_id,
+                        "tournament_id": row["tournament_id"],
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                await db.execute(
+                    """UPDATE application_idempotency
+                       SET status='APPLIED',result_payload=?,completed_at=?
+                       WHERE operation_key=?""",
+                    (payload, utc_now(), operation_key),
+                )
+                await db.execute(
+                    """INSERT INTO audit_log(
+                       guild_id,actor_id,action,details,created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        row["guild_id"], reviewer_id,
+                        f"scoreboard.{status}",
+                        f"submission={submission_id}; note={note[:200]}",
+                        utc_now(),
+                    ),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
         await self._refresh(row["tournament_id"])
         automation = self.bot.get_cog("AutomationCog")
         if automation:
             await automation.refresh_tournament_checklist(row["tournament_id"])
         if decision == "approve":
             await self.archive_approved_evidence(submission_id)
-        return True, f"Submission `{submission_id}` {status}.", row["tournament_id"]
+        return True, result_message, row["tournament_id"]
 
     async def correct_submission(
         self,

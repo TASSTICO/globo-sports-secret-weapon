@@ -20,6 +20,27 @@ class BracketCog(commands.Cog):
 
     async def _create_round(self, tournament_id: int, teams: list[int], round_number: int) -> int:
         phase = "final" if len(teams) <= 2 else "elimination"
+        event = await self.bot.db.fetchone(
+            "SELECT best_of FROM tournaments WHERE id=?", (tournament_id,)
+        )
+        best_of = int(event["best_of"]) if event else 3
+        phase_row = await self.bot.db.fetchone(
+            "SELECT id FROM event_phases WHERE tournament_id=? AND phase_key=?",
+            (tournament_id, f"{phase}_{round_number}"),
+        )
+        if phase_row:
+            phase_id = phase_row["id"]
+        else:
+            phase_id = await self.bot.db.execute(
+                """INSERT INTO event_phases(
+                   tournament_id,phase_key,phase_order,format,best_of,status,
+                   configuration,created_at)
+                   VALUES(?,?,?,?,?,'active','{}',?)""",
+                (
+                    tournament_id, f"{phase}_{round_number}", round_number,
+                    "single_elimination", best_of, utc_now(),
+                ),
+            )
         round_id = await self.bot.db.execute(
             """INSERT INTO bracket_rounds(tournament_id,round_number,phase,status,created_at)
                VALUES(?,?,?,'active',?)""", (tournament_id, round_number, phase, utc_now()))
@@ -36,6 +57,18 @@ class BracketCog(commands.Cog):
                 await self.bot.db.execute(
                     """UPDATE bracket_matches SET winner_id=?,status='completed',completed_at=? WHERE id=?""",
                     (team1, utc_now(), match_id))
+            else:
+                await self.bot.db.execute(
+                    """INSERT INTO matches(
+                       tournament_id,round_number,team1_id,team2_id,best_of,
+                       status,schedule_order,phase_id,bracket_match_id,
+                       evidence_state,lifecycle_state)
+                       VALUES(?,?,?,?,?,'scheduled',?,?,?,?,?)""",
+                    (
+                        tournament_id, round_number, team1, team2, best_of,
+                        position, phase_id, match_id, "missing", "scheduled",
+                    ),
+                )
         return round_id
 
     async def _advance(self, tournament_id: int) -> int | None:
@@ -51,8 +84,13 @@ class BracketCog(commands.Cog):
             return None
         await self.bot.db.execute("UPDATE bracket_rounds SET status='completed',completed_at=? WHERE id=?",
                                   (utc_now(), current["id"]))
+        await self.bot.db.execute(
+            """UPDATE event_phases SET status='completed',completed_at=?
+               WHERE tournament_id=? AND phase_order=?""",
+            (utc_now(), tournament_id, current["round_number"]),
+        )
         event = await self.bot.db.fetchone("SELECT format FROM tournaments WHERE id=?", (tournament_id,))
-        max_losses = 2 if event and event["format"].replace("-", "_") == "double_elimination" else 1
+        max_losses = 1
         active = await self.bot.db.fetchall(
             """SELECT team_id,losses,seed FROM bracket_entries
                WHERE tournament_id=? AND losses<? ORDER BY losses,seed""", (tournament_id, max_losses))
@@ -70,9 +108,11 @@ class BracketCog(commands.Cog):
             return
         async with self._locks[tournament_id]:
             event = await self.bot.db.fetchone("SELECT * FROM tournaments WHERE id=?", (tournament_id,))
-            if not event or event["format"].replace("-", "_") not in {"single_elimination", "double_elimination"}:
+            if not event or event["format"].replace("-", "_") != "single_elimination":
                 await interaction.response.send_message(
-                    "Set the event format to `single_elimination` or `double_elimination` first.", ephemeral=True)
+                    "Only audited `single_elimination` brackets are currently enabled. "
+                    "Double elimination remains disabled until a true winners/losers "
+                    "bracket passes production tests.", ephemeral=True)
                 return
             existing = await self.bot.db.fetchone(
                 "SELECT COUNT(*) total FROM bracket_rounds WHERE tournament_id=?", (tournament_id,))
@@ -125,6 +165,15 @@ class BracketCog(commands.Cog):
                    reported_by=?,approved_by=?,completed_at=? WHERE id=?""",
                 (winner, loser, team1_score, team2_score, interaction.user.id, interaction.user.id,
                  utc_now(), bracket_match_id))
+            await self.bot.db.execute(
+                """UPDATE matches SET team1_score=?,team2_score=?,status='completed',
+                   lifecycle_state='official',approved_by=?
+                   WHERE bracket_match_id=?""",
+                (
+                    team1_score, team2_score, interaction.user.id,
+                    bracket_match_id,
+                ),
+            )
             await self.bot.db.execute(
                 "UPDATE bracket_entries SET losses=losses+1 WHERE tournament_id=? AND team_id=?",
                 (match["tournament_id"], loser))

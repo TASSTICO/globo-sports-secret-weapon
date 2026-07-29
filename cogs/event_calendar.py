@@ -8,10 +8,113 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from checks import require_staff
-from server_architecture import GLOBO_GUILD_ID, channel_id
+from server_architecture import GLOBO_GUILD_ID, channel_id, channel_url
 
 
 DEFAULT_CALENDAR_CHANNEL_ID = channel_id("event_calendar")
+
+
+class EventActionLinks(discord.ui.View):
+    """Contextual links shown privately after a calendar choice."""
+
+    def __init__(
+        self,
+        *,
+        live: bool = False,
+        completed: bool = False,
+        club_vote: bool = False,
+    ) -> None:
+        super().__init__(timeout=120)
+        if club_vote:
+            self.add_item(
+                discord.ui.Button(
+                    label="Vote for August",
+                    emoji="🗳️",
+                    style=discord.ButtonStyle.link,
+                    url=channel_url("announcements"),
+                )
+            )
+        if live:
+            self.add_item(
+                discord.ui.Button(
+                    label="Open Live Center",
+                    emoji="🔴",
+                    style=discord.ButtonStyle.link,
+                    url=channel_url("live_match_center"),
+                )
+            )
+            self.add_item(
+                discord.ui.Button(
+                    label="Submit Screenshots",
+                    emoji="📸",
+                    style=discord.ButtonStyle.link,
+                    url=channel_url("submit_results"),
+                )
+            )
+        if completed:
+            self.add_item(
+                discord.ui.Button(
+                    label="Official Results",
+                    emoji="🏆",
+                    style=discord.ButtonStyle.link,
+                    url=channel_url("live_match_center"),
+                )
+            )
+            self.add_item(
+                discord.ui.Button(
+                    label="Player Performance",
+                    emoji="📊",
+                    style=discord.ButtonStyle.link,
+                    url=channel_url("tournament_performance"),
+                )
+            )
+
+
+class CalendarNavigationView(discord.ui.View):
+    """Three-question navigation for the permanent public calendar."""
+
+    def __init__(self, cog: "EventCalendarCog") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(
+        label="Current Event",
+        emoji="🔥",
+        style=discord.ButtonStyle.danger,
+        custom_id="globo:calendar:current",
+    )
+    async def current_event(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        await self.cog.show_current_event(interaction)
+
+    @discord.ui.button(
+        label="Upcoming",
+        emoji="📅",
+        style=discord.ButtonStyle.primary,
+        custom_id="globo:calendar:upcoming",
+    )
+    async def upcoming(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        await self.cog.show_upcoming_events(interaction)
+
+    @discord.ui.button(
+        label="Past Results",
+        emoji="🏆",
+        style=discord.ButtonStyle.secondary,
+        custom_id="globo:calendar:past",
+    )
+    async def past_results(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        await self.cog.show_past_results(interaction)
 
 
 def discord_time(value: str | None, style: str = "F") -> str:
@@ -34,6 +137,7 @@ class EventCalendarCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self.bot.add_view(CalendarNavigationView(self))
         self.calendar_monitor.start()
 
     def cog_unload(self) -> None:
@@ -62,6 +166,13 @@ class EventCalendarCog(commands.Cog):
                WHERE t.guild_id=? AND m.status='scheduled'
                  AND m.scheduled_at IS NOT NULL
                ORDER BY m.scheduled_at ASC LIMIT 8""",
+            (guild_id,),
+        )
+        polls = await self.bot.db.fetchall(
+            """SELECT title,opens_at,closes_at,status
+               FROM club_event_polls
+               WHERE guild_id=? AND status IN ('scheduled','open')
+               ORDER BY opens_at ASC LIMIT 3""",
             (guild_id,),
         )
         embed = discord.Embed(
@@ -118,6 +229,21 @@ class EventCalendarCog(commands.Cog):
                 value="No upcoming tournament has been scheduled yet.",
                 inline=False,
             )
+        if polls:
+            poll_lines = [
+                (
+                    f"🗳️ **{poll['title']}** • "
+                    f"{poll['status'].title()}\n"
+                    f"Opens {discord_time(poll['opens_at'], 'F')} • "
+                    f"Closes {discord_time(poll['closes_at'], 'F')}"
+                )
+                for poll in polls
+            ]
+            embed.add_field(
+                name="🗳️ Club Votes",
+                value="\n\n".join(poll_lines),
+                inline=False,
+            )
 
         now = datetime.now()
         embed.add_field(
@@ -144,11 +270,10 @@ class EventCalendarCog(commands.Cog):
                 inline=False,
             )
         embed.add_field(
-            name="🔔 Calendar Guide",
+            name="🧭 Where Do You Want To Go?",
             value=(
-                "Registration and check-in buttons remain in their dedicated "
-                "channels. Major reminders and changes are also posted in "
-                "Announcements."
+                "Use the buttons below to see what is happening now, what is "
+                "coming next, or the results of completed events."
             ),
             inline=False,
         )
@@ -156,6 +281,186 @@ class EventCalendarCog(commands.Cog):
             text="Globo Sports • Automatically refreshed every 5 minutes"
         )
         return embed
+
+    async def show_current_event(
+        self,
+        interaction: discord.Interaction,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        event = await self.bot.db.fetchone(
+            """SELECT t.id,t.name,t.mode,t.format,t.best_of,t.status,
+                      e.registration_open_at,e.registration_close_at,
+                      e.checkin_open_at,e.checkin_close_at,e.start_at
+               FROM tournaments t
+               LEFT JOIN event_settings e ON e.tournament_id=t.id
+               WHERE t.guild_id=?
+                 AND t.status NOT IN ('completed','cancelled','archived')
+               ORDER BY CASE t.status
+                    WHEN 'live' THEN 0 WHEN 'checkin' THEN 1
+                    WHEN 'open' THEN 2 WHEN 'registration' THEN 3
+                    WHEN 'closed' THEN 4 ELSE 5 END,
+                    COALESCE(e.start_at,t.created_at) ASC
+               LIMIT 1""",
+            (interaction.guild_id,),
+        )
+        if not event:
+            poll = await self.bot.db.fetchone(
+                """SELECT * FROM club_event_polls
+                   WHERE guild_id=? AND status='open'
+                   ORDER BY opens_at DESC LIMIT 1""",
+                (interaction.guild_id,),
+            )
+            if poll:
+                await interaction.followup.send(
+                    embed=discord.Embed(
+                        title=f"🗳️ {poll['title']}",
+                        description=(
+                            "The club vote is open now.\n"
+                            f"**Closes:** {discord_time(poll['closes_at'], 'F')}"
+                        ),
+                        color=discord.Color.from_rgb(130, 70, 255),
+                    ),
+                    view=EventActionLinks(club_vote=True),
+                    ephemeral=True,
+                )
+                return
+            await interaction.followup.send(
+                "There is no active Globo Sports event right now. Press "
+                "**Upcoming** to see what is next.",
+                ephemeral=True,
+            )
+            return
+        registration = await self.bot.db.fetchone(
+            """SELECT status FROM registrations
+               WHERE tournament_id=? AND user_id=?""",
+            (event["id"], interaction.user.id),
+        )
+        checkin = await self.bot.db.fetchone(
+            """SELECT status FROM checkins
+               WHERE tournament_id=? AND user_id=?""",
+            (event["id"], interaction.user.id),
+        )
+        embed = discord.Embed(
+            title=f"🔥 {event['name']}",
+            description=(
+                f"**Status:** {event['status'].replace('_', ' ').title()}\n"
+                f"**Format:** {event['mode']} • "
+                f"{event['format'].replace('_', ' ').title()} • "
+                f"Best of {event['best_of']}\n"
+                f"**Begins:** {discord_time(event['start_at'], 'F')}\n\n"
+                f"**Your registration:** "
+                f"{registration['status'].title() if registration else 'Not registered'}\n"
+                f"**Your check-in:** "
+                f"{checkin['status'].replace('_', ' ').title() if checkin else 'Not recorded'}"
+            ),
+            color=(
+                discord.Color.red()
+                if event["status"] == "live"
+                else discord.Color.gold()
+            ),
+        )
+        await interaction.followup.send(
+            embed=embed,
+            view=EventActionLinks(
+                live=event["status"] in {"live", "closed"}
+            ),
+            ephemeral=True,
+        )
+
+    async def show_upcoming_events(
+        self,
+        interaction: discord.Interaction,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        events = await self.bot.db.fetchall(
+            """SELECT t.name,t.mode,t.format,t.status,e.start_at,
+                      e.registration_open_at,e.checkin_open_at
+               FROM tournaments t
+               LEFT JOIN event_settings e ON e.tournament_id=t.id
+               WHERE t.guild_id=?
+                 AND t.status NOT IN ('completed','cancelled','archived','live')
+               ORDER BY COALESCE(e.start_at,t.created_at) ASC LIMIT 5""",
+            (interaction.guild_id,),
+        )
+        lines = [
+            (
+                f"**{event['name']}**\n"
+                f"{event['mode']} • {event['format'].replace('_', ' ').title()} "
+                f"• {discord_time(event['start_at'], 'F')}"
+            )
+            for event in events
+        ]
+        polls = await self.bot.db.fetchall(
+            """SELECT title,opens_at,closes_at,status
+               FROM club_event_polls
+               WHERE guild_id=? AND status IN ('scheduled','open')
+               ORDER BY opens_at ASC LIMIT 3""",
+            (interaction.guild_id,),
+        )
+        lines.extend(
+            (
+                f"🗳️ **{poll['title']}**\n"
+                f"Voting opens {discord_time(poll['opens_at'], 'F')} and "
+                f"closes {discord_time(poll['closes_at'], 'F')}"
+            )
+            for poll in polls
+        )
+        ladder = self.bot.get_cog("Top25Cog")
+        if ladder:
+            settings = await self.bot.db.fetchone(
+                "SELECT timezone FROM ladder_settings WHERE guild_id=?",
+                (interaction.guild_id,),
+            )
+            timezone_name = (
+                settings["timezone"]
+                if settings and settings["timezone"]
+                else "America/New_York"
+            )
+            open_now, state = ladder.window_state(timezone_name)
+            lines.append(
+                "⚔️ **Top 25 Challenge Window**\n"
+                f"{'🟢 OPEN NOW' if open_now else '🔒 CLOSED'} · {state}\n"
+                "Monthly windows: **1st–7th** and **15th–21st**."
+            )
+        await interaction.followup.send(
+            embed=discord.Embed(
+                title="📅 Upcoming Globo Sports Events",
+                description="\n\n".join(lines) or "Nothing is scheduled yet.",
+                color=discord.Color.blurple(),
+            ),
+            ephemeral=True,
+        )
+
+    async def show_past_results(
+        self,
+        interaction: discord.Interaction,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        events = await self.bot.db.fetchall(
+            """SELECT t.name,t.mode,t.format,e.start_at
+               FROM tournaments t
+               LEFT JOIN event_settings e ON e.tournament_id=t.id
+               WHERE t.guild_id=? AND t.status='completed'
+               ORDER BY COALESCE(e.start_at,t.created_at) DESC LIMIT 5""",
+            (interaction.guild_id,),
+        )
+        lines = [
+            (
+                f"🏆 **{event['name']}**\n"
+                f"{event['mode']} • {event['format'].replace('_', ' ').title()} "
+                f"• {discord_time(event['start_at'], 'D')}"
+            )
+            for event in events
+        ]
+        await interaction.followup.send(
+            embed=discord.Embed(
+                title="🏆 Past Event Results",
+                description="\n\n".join(lines) or "No completed events yet.",
+                color=discord.Color.gold(),
+            ),
+            view=EventActionLinks(completed=bool(events)),
+            ephemeral=True,
+        )
 
     async def publish_or_refresh(
         self, guild: discord.Guild, channel: discord.TextChannel
@@ -170,10 +475,11 @@ class EventCalendarCog(commands.Cog):
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 message = None
         embed = await self.calendar_embed(guild.id)
+        view = CalendarNavigationView(self)
         if message:
-            await message.edit(embed=embed)
+            await message.edit(embed=embed, view=view)
         else:
-            message = await channel.send(embed=embed)
+            message = await channel.send(embed=embed, view=view)
             try:
                 await message.pin(reason="Official Globo Sports event calendar")
             except (discord.Forbidden, discord.HTTPException):
@@ -186,12 +492,30 @@ class EventCalendarCog(commands.Cog):
         )
         cleanup_key = "event_calendar_initial_cleanup_completed"
         if await self.bot.db.get_setting(guild.id, cleanup_key) != "completed":
-            deleted = await channel.purge(
-                limit=None,
-                check=lambda item: item.id != message.id,
-                bulk=True,
-                reason="Replace prior calendar posts with the live calendar",
-            )
+            deleted = []
+            async for item in channel.history(limit=100):
+                if (
+                    item.id == message.id
+                    or item.pinned
+                    or self.bot.user is None
+                    or item.author.id != self.bot.user.id
+                ):
+                    continue
+                if not any(
+                    "EVENT CALENDAR" in (embed.title or "").upper()
+                    for embed in item.embeds
+                ):
+                    continue
+                try:
+                    await item.delete(
+                        reason="Remove superseded bot Event Calendar panel"
+                    )
+                    deleted.append(item)
+                except (discord.Forbidden, discord.HTTPException):
+                    logging.warning(
+                        "Could not remove superseded calendar message %s.",
+                        item.id,
+                    )
             await self.bot.db.set_setting(guild.id, cleanup_key, "completed")
             await self.bot.db.audit(
                 guild.id,

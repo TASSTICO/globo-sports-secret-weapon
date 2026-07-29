@@ -8,20 +8,16 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
+from server_architecture import channel_url
 
 
-GUILD_ID = 1513600555690234030
-PLAYER_CARD_STUDIO = 1528147529022312499
-PLAYER_CARD_GALLERY = 1520762933699936436
-EVENT_CALENDAR = 1525251813933318347
-LIVE_CENTER = 1530009798299488317
-MATCH_RESULTS = 1521700607340187791
-OFFICIAL_TOP25 = 1521700548758470706
-CHALLENGE_CENTER = 1528486279040340099
-
-
-def channel_url(channel_id: int) -> str:
-    return f"https://discord.com/channels/{GUILD_ID}/{channel_id}"
+PLAYER_CARD_STUDIO = "player_card_studio"
+PLAYER_CARD_GALLERY = "player_cards"
+EVENT_CALENDAR = "event_calendar"
+LIVE_CENTER = "live_match_center"
+MATCH_RESULTS = "submit_results"
+OFFICIAL_TOP25 = "rankings"
+CHALLENGE_CENTER = "challenge_center"
 
 
 class ClubHubView(discord.ui.View):
@@ -53,12 +49,24 @@ class ClubHubView(discord.ui.View):
                ORDER BY generated_at DESC,tournament_id DESC LIMIT 1""",
             (interaction.user.id,),
         )
+        onboarding = self.cog.bot.get_cog("PlayerCardOnboardingCog")
+        eligibility = (
+            await onboarding.competition_eligibility(interaction.user)
+            if onboarding and isinstance(interaction.user, discord.Member)
+            else None
+        )
         card = "✅ Published" if profile and profile["card_message_url"] else "⚠️ Not published"
+        identity = (
+            "✅ Competition ready"
+            if eligibility and eligibility["eligible"]
+            else "⚠️ Action required"
+        )
         rank = f"🏆 Rank #{latest['rank_number']}" if latest else "⚪ Unranked"
         embed = discord.Embed(
             title="🪪 MY GLOBO PLAYER",
             description=(
                 f"**Player Card:** {card}\n"
+                f"**Eligibility:** {identity}\n"
                 f"**Current standing:** {rank}\n\n"
                 "Use the buttons below to open your career, trophy cabinet, "
                 "Player Card Studio, or published card gallery."
@@ -85,6 +93,7 @@ class ClubHubView(discord.ui.View):
     ) -> None:
         event = await self.cog.bot.db.fetchone(
             """SELECT * FROM tournaments WHERE guild_id=?
+               AND status NOT IN ('completed','archived','cancelled')
                ORDER BY CASE status
                    WHEN 'live' THEN 0
                    WHEN 'checkin' THEN 1
@@ -107,7 +116,6 @@ class ClubHubView(discord.ui.View):
             )
             summary = (
                 f"**Active event:** {event['name']}\n"
-                f"**Event ID:** `{event['id']}`\n"
                 f"**Status:** {event['status'].upper()}\n"
                 f"**Your team:** {assignment}\n\n"
             )
@@ -125,7 +133,16 @@ class ClubHubView(discord.ui.View):
         )
         await interaction.response.send_message(
             embed=embed,
-            view=EventActionView(self.cog),
+            view=EventActionView(
+                self.cog,
+                can_submit=bool(
+                    event
+                    and roster
+                    and event["status"] in {
+                        "live", "reported", "review", "evidence_review",
+                    }
+                ),
+            ),
             ephemeral=True,
         )
 
@@ -205,15 +222,18 @@ class ClubHubView(discord.ui.View):
         interaction: discord.Interaction,
         _: discord.ui.Button,
     ) -> None:
-        profile = await self.cog.bot.db.fetchone(
-            "SELECT * FROM player_profiles WHERE guild_id=? AND user_id=?",
-            (interaction.guild_id, interaction.user.id),
+        onboarding = self.cog.bot.get_cog("PlayerCardOnboardingCog")
+        eligibility = (
+            await onboarding.competition_eligibility(interaction.user)
+            if onboarding and isinstance(interaction.user, discord.Member)
+            else None
         )
-        if not profile or not profile["card_message_url"]:
+        if not eligibility or not eligibility["eligible"]:
             title = "🪪 Build your Player Card"
             description = (
-                "Your next step is to complete your official player identity in the "
-                "Player Card Studio."
+                "Your next step is to complete every required part of your "
+                "official player identity. Open the Player Card Studio for the "
+                "one missing action."
             )
             view: discord.ui.View = PlayerActionView(self.cog)
         else:
@@ -331,7 +351,7 @@ class PlayerActionView(discord.ui.View):
 
 
 class EventActionView(discord.ui.View):
-    def __init__(self, cog: "ClubHubCog") -> None:
+    def __init__(self, cog: "ClubHubCog", *, can_submit: bool = False) -> None:
         super().__init__(timeout=120)
         self.cog = cog
         self.add_item(discord.ui.Button(
@@ -344,15 +364,17 @@ class EventActionView(discord.ui.View):
             emoji="📡",
             url=channel_url(LIVE_CENTER),
         ))
-        self.add_item(discord.ui.Button(
-            label="Submit Results",
-            emoji="📸",
-            url=channel_url(MATCH_RESULTS),
-        ))
+        if can_submit:
+            self.add_item(discord.ui.Button(
+                label="Submit Results",
+                emoji="📸",
+                url=channel_url(MATCH_RESULTS),
+            ))
 
     async def latest_event(self, guild_id: int):
         return await self.cog.bot.db.fetchone(
             """SELECT * FROM tournaments WHERE guild_id=?
+               AND status NOT IN ('completed','archived','cancelled')
                ORDER BY CASE status
                    WHEN 'live' THEN 0 WHEN 'checkin' THEN 1
                    WHEN 'registration' THEN 2 WHEN 'scheduled' THEN 3
@@ -428,7 +450,8 @@ class EventActionView(discord.ui.View):
         )
         lines = [
             (
-                f"**M{row['id']}** · {row['team1_emoji']} {row['team1_name']} "
+                f"**Round {row['round_number']}** · "
+                f"{row['team1_emoji']} {row['team1_name']} "
                 f"vs {row['team2_emoji']} {row['team2_name']} · "
                 f"`{row['status'].upper()}`"
             )

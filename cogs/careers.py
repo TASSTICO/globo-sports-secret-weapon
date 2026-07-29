@@ -9,6 +9,36 @@ from database import utc_now
 from visuals import rank_badge
 
 
+def trophy_icon(name: str) -> str:
+    value = name.casefold()
+    if "champion" in value or "first place" in value:
+        return "🏆"
+    if "runner" in value or "second place" in value:
+        return "🥈"
+    if "third place" in value:
+        return "🥉"
+    if "mvp" in value:
+        return "⭐"
+    if "goal" in value or "golden boot" in value:
+        return "⚽"
+    if "assist" in value:
+        return "🎯"
+    if "defen" in value or "interception" in value:
+        return "🛡️"
+    if "save" in value or "keeper" in value:
+        return "🧤"
+    return "🏅"
+
+
+def trophy_label(name: str) -> str:
+    """Remove a stored display emoji so the cabinet adds exactly one icon."""
+    cleaned = name.strip()
+    for icon in ("🏆", "🥇", "🥈", "🥉", "🏅", "⭐", "⚽", "🎯", "🛡️", "🧤"):
+        if cleaned.startswith(icon):
+            return cleaned[len(icon):].lstrip(" —-·")
+    return cleaned
+
+
 class CareerCog(commands.Cog):
     career = app_commands.Group(
         name="career", description="Persistent player career profiles."
@@ -45,8 +75,12 @@ class CareerCog(commands.Cog):
                WHERE t.guild_id=? AND s.user_id=?""",
             (interaction.guild_id, member.id),
         )
-        trophies = await self.bot.db.fetchone(
-            "SELECT COUNT(*) total FROM trophies WHERE guild_id=? AND user_id=?",
+        trophies = await self.bot.db.fetchall(
+            """SELECT tr.*, t.name AS tournament_name
+               FROM trophies tr
+               LEFT JOIN tournaments t ON t.id=tr.tournament_id
+               WHERE tr.guild_id=? AND tr.user_id=?
+               ORDER BY tr.id DESC""",
             (interaction.guild_id, member.id),
         )
         details = await self.bot.db.fetchone(
@@ -94,7 +128,7 @@ class CareerCog(commands.Cog):
                 f"**Rematch:** "
                 f"{profile['rematch_name'] if profile and profile['rematch_name'] else 'Not linked'}\n"
                 f"**Top 25 Rank:** {rank_text}\n"
-                f"**Trophies:** {trophies['total']}"
+                f"**Career Hardware:** 🏆 **{len(trophies)}**"
             ),
             inline=False,
         )
@@ -132,6 +166,34 @@ class CareerCog(commands.Cog):
             ),
             inline=True,
         )
+        if trophies:
+            featured = []
+            for trophy in trophies[:6]:
+                context = (
+                    f"\n└ *{trophy['tournament_name']}*"
+                    if trophy["tournament_name"]
+                    else ""
+                )
+                featured.append(
+                    f"{trophy_icon(trophy['trophy_name'])} "
+                    f"**{trophy_label(trophy['trophy_name'])}**{context}"
+                )
+            if len(trophies) > 6:
+                featured.append(
+                    f"✨ **+{len(trophies) - 6} more honors** · Use `/trophy showcase`"
+                )
+            cabinet = "\n\n".join(featured)
+        else:
+            cabinet = (
+                "🔒 **The cabinet is ready.**\n"
+                "Compete in official Globo Sports events to earn your first honor."
+            )
+        embed.add_field(
+            name=f"🏛️ TROPHY CABINET · {len(trophies)} PIECES",
+            value=cabinet,
+            inline=False,
+        )
+
         ladder_text = "No official ladder matches yet."
         if challenge:
             ladder_text = (
