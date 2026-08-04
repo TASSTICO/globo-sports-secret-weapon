@@ -977,12 +977,65 @@ class ClubSupportConfirmView(discord.ui.View):
         )
 
 
+class ClubSupportApplicantSelect(discord.ui.UserSelect):
+    def __init__(
+        self,
+        cog: "Top25Cog",
+        challenge_id: int,
+        side: str,
+        captain_id: int,
+    ):
+        self.cog = cog
+        self.challenge_id = challenge_id
+        self.side = side
+        self.captain_id = captain_id
+        super().__init__(
+            placeholder="Choose the applicant you want for this spot",
+            min_values=1,
+            max_values=1,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.captain_id:
+            await interaction.response.send_message(
+                "Only the affected captain can choose the Club Support applicant.",
+                ephemeral=True,
+            )
+            return
+        await self.cog.captain_choose_club_support_applicant(
+            interaction,
+            self.challenge_id,
+            self.side,
+            self.values[0].id,
+        )
+
+
+class ClubSupportApplicantChoiceView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "Top25Cog",
+        challenge_id: int,
+        side: str,
+        captain_id: int,
+    ):
+        super().__init__(timeout=86400)
+        self.add_item(
+            ClubSupportApplicantSelect(
+                cog,
+                challenge_id,
+                side,
+                captain_id,
+            )
+        )
+
+
 class ClubSupportClaimButton(discord.ui.Button):
     """Persistent, challenge-bound entry point for a public support opening."""
 
     def __init__(self, cog: "Top25Cog", challenge_id: int, side: str):
         super().__init__(
-            label="Join to Help",
+            label="Apply to Help",
             emoji="\U0001f91d",
             style=discord.ButtonStyle.success,
             custom_id=f"globo:ladder:support_join:{challenge_id}:{side}",
@@ -3399,8 +3452,8 @@ class Top25Cog(commands.Cog):
                 "🌐 Shown in your local timezone.\n"
                 "**Server:** Central\n"
                 f"**Eligibility:** {eligibility}\n\n"
-                "Press **Join to Help**, review the locked time, then confirm you can play. "
-                "The first eligible confirmed player receives the spot."
+                "Press **Apply to Help**, review the locked time, then confirm you can play. "
+                "The captain receives the applicant list and chooses who fills the spot."
             ),
             color=discord.Color.from_rgb(122, 90, 248),
             timestamp=datetime.now(timezone.utc),
@@ -3734,38 +3787,47 @@ class Top25Cog(commands.Cog):
                     )
                     return
 
-            try:
-                captain_id, preserved_id = (
-                    await self.bot.db.claim_ladder_support_spot(
-                        challenge_id=challenge_id,
-                        side=side,
-                        claimant_id=member.id,
-                    )
-                )
-            except ValueError as exc:
-                await interaction.followup.send(str(exc), ephemeral=True)
-                return
+            captain_id = int(opening["captain_id"])
+            applicant_key = (
+                f"ladder_support_applicants:{challenge_id}:{side}"
+            )
+            raw_applicants = await self.bot.db.get_setting(
+                interaction.guild.id,
+                applicant_key,
+            )
+            applicant_ids = (
+                [int(item) for item in json.loads(raw_applicants)]
+                if raw_applicants
+                else []
+            )
+            if member.id not in applicant_ids:
+                applicant_ids.append(member.id)
+            await self.bot.db.set_setting(
+                interaction.guild.id,
+                applicant_key,
+                json.dumps(applicant_ids),
+            )
 
-        joined_label = await self._visible_player_label(
+        applicant_label = await self._visible_player_label(
             interaction.guild,
             member.id,
         )
-        preserved_label = await self._visible_player_label(
-            interaction.guild,
-            preserved_id,
-        )
+        applicant_lines = [
+            f"• <@{user_id}>"
+            for user_id in applicant_ids[-10:]
+        ]
         await self._edit_club_support_card(
             interaction.guild,
             challenge_id,
             side,
-            title=f"Club Support Filled - Challenge #{challenge_id}",
+            title=f"Club Support Applicants - Challenge #{challenge_id}",
             description=(
-                f"{joined_label} joined the **{side.title()} Squad**.\n"
-                f"Kickoff: {self._discord_time_pair(scheduled.isoformat())}\n"
-                "🌐 Shown in your local timezone.\n\n"
-                "Thank you for supporting the club."
+                f"{len(applicant_ids)} player(s) have applied for the "
+                f"**{side.title()} Squad** support spot.\n\n"
+                + "\n".join(applicant_lines)
+                + "\n\nThe captain chooses who gets the spot."
             ),
-            color=discord.Color.green(),
+            color=discord.Color.blurple(),
         )
         captain = interaction.guild.get_member(captain_id)
         if captain is None:
@@ -3773,33 +3835,43 @@ class Top25Cog(commands.Cog):
                 captain = await interaction.guild.fetch_member(captain_id)
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 captain = None
-        confirmation = discord.Embed(
-            title=f"Challenge #{challenge_id} - Support Spot Filled",
+        captain_embed = discord.Embed(
+            title=f"Challenge #{challenge_id} - Club Support Applicant",
             description=(
-                f"{joined_label} filled the open starter spot.\n"
-                f"{preserved_label} remains confirmed.\n"
+                f"{applicant_label} applied for your **{side.title()} Squad** open spot.\n"
                 f"**Kickoff:** {self._discord_time_pair(scheduled.isoformat())}\n"
-                "🌐 Shown in your local timezone."
+                "🌐 Shown in your local timezone.\n\n"
+                "Use the selector below to choose the player you want. The spot is "
+                "not filled until the captain chooses."
             ),
-            color=discord.Color.green(),
+            color=discord.Color.blurple(),
         )
         if captain is not None:
             try:
-                await self.send_player_dm(captain, embed=confirmation)
+                await self.send_player_dm(
+                    captain,
+                    embed=captain_embed,
+                    view=ClubSupportApplicantChoiceView(
+                        self,
+                        challenge_id,
+                        side,
+                        captain_id,
+                    ),
+                )
             except (discord.Forbidden, discord.HTTPException):
                 pass
         try:
             await self.send_player_dm(member,
                 embed=discord.Embed(
-                    title=f"Challenge #{challenge_id} - You Are In",
+                    title=f"Challenge #{challenge_id} - Application Sent",
                     description=(
-                        f"You joined the **{side.title()} Squad**.\n"
+                        f"You applied for the **{side.title()} Squad** support spot.\n"
                         f"**Kickoff:** {self._discord_time_pair(scheduled.isoformat())}\n"
                         "🌐 Shown in your local timezone.\n"
                         "**Server:** Central\n\n"
-                        "Your button confirmation counted as your attendance confirmation."
+                        "The captain chooses who fills the spot. Watch for a follow-up DM."
                     ),
-                    color=discord.Color.green(),
+                    color=discord.Color.blurple(),
                 )
             )
         except (discord.Forbidden, discord.HTTPException):
@@ -3807,10 +3879,10 @@ class Top25Cog(commands.Cog):
         await self.bot.db.audit(
             interaction.guild.id,
             member.id,
-            "top25.club_support_claimed",
+            "top25.club_support_applied",
             (
                 f"challenge={challenge_id};side={side};captain={captain_id};"
-                f"preserved={preserved_id}"
+                f"applicant={member.id}"
             ),
         )
         await self.refresh_public_challenge_card(
@@ -3818,8 +3890,139 @@ class Top25Cog(commands.Cog):
             challenge_id,
         )
         await interaction.followup.send(
-            f"You joined Challenge **#{challenge_id}**. The captain and Live Card "
-            "have been updated.",
+            f"✅ Application sent for Challenge **#{challenge_id}**. The captain "
+            "will choose who fills the spot.",
+            ephemeral=True,
+        )
+
+    async def captain_choose_club_support_applicant(
+        self,
+        interaction: discord.Interaction,
+        challenge_id: int,
+        side: str,
+        applicant_id: int,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        opening = await self.bot.db.fetchone(
+            """SELECT o.guild_id,o.captain_id,o.status,d.scheduled_at
+               FROM ladder_support_openings o
+               LEFT JOIN ladder_challenge_details d ON d.challenge_id=o.challenge_id
+               WHERE o.challenge_id=? AND o.side=?""",
+            (challenge_id, side),
+        )
+        if not opening:
+            await interaction.followup.send(
+                "That Club Support spot is no longer open.",
+                ephemeral=True,
+            )
+            return
+        guild_id = int(opening["guild_id"])
+        captain_id = int(opening["captain_id"])
+        guild = interaction.guild or self.bot.get_guild(guild_id)
+        is_captain = interaction.user.id == captain_id
+        is_staff = False
+        if interaction.guild is not None:
+            is_staff = await require_staff(interaction, silent=True)
+        if not is_captain and not is_staff:
+            await interaction.followup.send(
+                "Only the affected captain or staff can choose this applicant.",
+                ephemeral=True,
+            )
+            return
+        if str(opening["status"]) != "open":
+            await interaction.followup.send(
+                "That Club Support spot has already been filled or closed.",
+                ephemeral=True,
+            )
+            return
+        applicant_key = f"ladder_support_applicants:{challenge_id}:{side}"
+        raw_applicants = await self.bot.db.get_setting(
+            guild_id,
+            applicant_key,
+        )
+        applicant_ids = (
+            [int(item) for item in json.loads(raw_applicants)]
+            if raw_applicants
+            else []
+        )
+        if applicant_id not in applicant_ids:
+            await interaction.followup.send(
+                "That player has not applied for this Club Support spot yet.",
+                ephemeral=True,
+            )
+            return
+        try:
+            _, preserved_id = await self.bot.db.claim_ladder_support_spot(
+                challenge_id=challenge_id,
+                side=side,
+                claimant_id=applicant_id,
+            )
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        if guild is None:
+            await interaction.followup.send(
+                "The applicant was chosen, but I could not refresh Discord messages because the server was not cached. Use the live card refresh command.",
+                ephemeral=True,
+            )
+            return
+        scheduled_at = opening["scheduled_at"] if opening else None
+        applicant = guild.get_member(applicant_id)
+        if applicant is None:
+            try:
+                applicant = await guild.fetch_member(applicant_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                applicant = None
+        joined_label = await self._visible_player_label(guild, applicant_id)
+        preserved_label = await self._visible_player_label(guild, preserved_id)
+        await self._edit_club_support_card(
+            guild,
+            challenge_id,
+            side,
+            title=f"Club Support Filled - Challenge #{challenge_id}",
+            description=(
+                f"{joined_label} was chosen for the **{side.title()} Squad**.\n"
+                f"{preserved_label} remains confirmed.\n"
+                + (
+                    f"Kickoff: {self._discord_time_pair(scheduled_at)}\n"
+                    "🌐 Shown in your local timezone.\n\n"
+                    if scheduled_at
+                    else ""
+                )
+                + "Captain-selected support spot filled."
+            ),
+            color=discord.Color.green(),
+        )
+        if applicant is not None:
+            try:
+                await self.send_player_dm(
+                    applicant,
+                    embed=discord.Embed(
+                        title=f"Challenge #{challenge_id} - You Are In",
+                        description=(
+                            f"You were chosen for the **{side.title()} Squad**.\n"
+                            + (
+                                f"**Kickoff:** {self._discord_time_pair(scheduled_at)}\n"
+                                "🌐 Shown in your local timezone.\n"
+                                if scheduled_at
+                                else ""
+                            )
+                            + "**Server:** Central"
+                        ),
+                        color=discord.Color.green(),
+                    ),
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+        await self.bot.db.audit(
+            guild_id,
+            interaction.user.id,
+            "top25.club_support_chosen",
+            f"challenge={challenge_id};side={side};applicant={applicant_id}",
+        )
+        await self.refresh_public_challenge_card(guild_id, challenge_id)
+        await interaction.followup.send(
+            f"✅ {joined_label} was chosen for Challenge **#{challenge_id}**.",
             ephemeral=True,
         )
 
