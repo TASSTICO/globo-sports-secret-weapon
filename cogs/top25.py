@@ -397,14 +397,25 @@ class SquadManualEntryModal(discord.ui.Modal, title="🔎 Type Teammate Names"):
                 ephemeral=True,
             )
             return
-        if not interaction.guild:
+        guild = interaction.guild
+        if guild is None:
+            row = await self.cog.bot.db.fetchone(
+                "SELECT guild_id FROM challenges WHERE id=?",
+                (self.challenge_id,),
+            )
+            guild = (
+                self.cog.bot.get_guild(int(row["guild_id"]))
+                if row and row["guild_id"] is not None
+                else None
+            )
+        if guild is None:
             await interaction.response.send_message(
-                "Use this inside the Globo Sports server.",
+                "I cannot load the Globo Sports server right now. Try again shortly.",
                 ephemeral=True,
             )
             return
         members, error = await self.cog.resolve_ladder_squad_members(
-            interaction.guild,
+            guild,
             [str(self.teammate_1.value), str(self.teammate_2.value)],
         )
         if error:
@@ -632,18 +643,35 @@ class PagedSquadBuilderView(discord.ui.View):
         )
 
     async def confirm_picks(self, interaction: discord.Interaction) -> None:
-        if len(self.selected_ids) != 2 or interaction.guild is None:
+        if len(self.selected_ids) != 2:
             await interaction.response.send_message(
                 "Choose exactly two eligible teammates.",
                 ephemeral=True,
             )
             return
+        guild = interaction.guild
+        if guild is None:
+            row = await self.cog.bot.db.fetchone(
+                "SELECT guild_id FROM challenges WHERE id=?",
+                (self.challenge_id,),
+            )
+            guild = (
+                self.cog.bot.get_guild(int(row["guild_id"]))
+                if row and row["guild_id"] is not None
+                else None
+            )
+        if guild is None:
+            await interaction.response.send_message(
+                "I cannot load the Globo Sports server right now. Try again shortly.",
+                ephemeral=True,
+            )
+            return
         members = []
         for user_id in self.selected_ids:
-            member = interaction.guild.get_member(user_id)
+            member = guild.get_member(user_id)
             if member is None:
                 try:
-                    member = await interaction.guild.fetch_member(user_id)
+                    member = await guild.fetch_member(user_id)
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     member = None
             if member is None:
@@ -1032,6 +1060,49 @@ class CaptainReplacementDMView(discord.ui.View):
         await self.cog.open_club_support_spot(
             interaction,
             self.challenge_id,
+        )
+
+
+class CaptainSquadDMView(discord.ui.View):
+    """Direct DM entry point so captains do not need channel access to pick squads."""
+
+    def __init__(self, cog: "Top25Cog", challenge_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.challenge_id = challenge_id
+
+    @discord.ui.button(
+        label="Pick Squad Now",
+        emoji="👥",
+        style=discord.ButtonStyle.success,
+        custom_id="globo:ladder:captain_pick_squad_dm",
+        row=0,
+    )
+    async def pick_squad(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        await self.cog.open_squad_builder(interaction, self.challenge_id)
+
+    @discord.ui.button(
+        label="Type Names Instead",
+        emoji="🔎",
+        style=discord.ButtonStyle.primary,
+        custom_id="globo:ladder:captain_type_squad_dm",
+        row=0,
+    )
+    async def type_names(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        await interaction.response.send_modal(
+            SquadManualEntryModal(
+                self.cog,
+                self.challenge_id,
+                interaction.user.id,
+            )
         )
 
 
@@ -2956,12 +3027,17 @@ class Top25Cog(commands.Cog):
         interaction: discord.Interaction,
         challenge_id: int,
     ) -> None:
+        guild_filter = ""
+        params: list[int] = [challenge_id]
+        if interaction.guild_id is not None:
+            guild_filter = " AND c.guild_id=?"
+            params.append(interaction.guild_id)
         row = await self.bot.db.fetchone(
-            """SELECT c.*,d.scheduled_at,d.proposed_times
+            f"""SELECT c.*,d.scheduled_at,d.proposed_times
                FROM challenges c
                JOIN ladder_challenge_details d ON d.challenge_id=c.id
-               WHERE c.id=? AND c.guild_id=?""",
-            (challenge_id, interaction.guild_id),
+               WHERE c.id=?{guild_filter}""",
+            tuple(params),
         )
         if (
             not row
@@ -2988,6 +3064,14 @@ class Top25Cog(commands.Cog):
             else:
                 message = "🕒 Match time must be locked before squads open."
             await interaction.response.send_message(message, ephemeral=True)
+            return
+
+        guild = interaction.guild or self.bot.get_guild(int(row["guild_id"]))
+        if guild is None:
+            await interaction.response.send_message(
+                "I cannot load the Globo Sports server right now. Try again shortly.",
+                ephemeral=True,
+            )
             return
 
         side = (
@@ -4951,12 +5035,17 @@ class Top25Cog(commands.Cog):
         substitute: discord.Member | None,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
+        guild_filter = ""
+        params: list[int] = [challenge_id]
+        if interaction.guild_id is not None:
+            guild_filter = " AND c.guild_id=?"
+            params.append(interaction.guild_id)
         row = await self.bot.db.fetchone(
-            """SELECT c.*,d.scheduled_at
+            f"""SELECT c.*,d.scheduled_at
                FROM challenges c
                JOIN ladder_challenge_details d ON d.challenge_id=c.id
-               WHERE c.id=? AND c.guild_id=?""",
-            (challenge_id, interaction.guild_id),
+               WHERE c.id=?{guild_filter}""",
+            tuple(params),
         )
         if not row or row["status"] != "accepted":
             await interaction.followup.send(
@@ -4977,6 +5066,15 @@ class Top25Cog(commands.Cog):
         else:
             await interaction.followup.send(
                 "Only the Challenger or Defender can register a squad.",
+                ephemeral=True,
+            )
+            return
+
+        guild_id = int(row["guild_id"])
+        guild = interaction.guild or self.bot.get_guild(guild_id)
+        if guild is None:
+            await interaction.followup.send(
+                "I cannot load the Globo Sports server right now. Try again shortly.",
                 ephemeral=True,
             )
             return
@@ -5003,7 +5101,7 @@ class Top25Cog(commands.Cog):
             )
             return
         rehearsal_active, rehearsal_allowed, _ = await self._rehearsal_access(
-            interaction.guild_id,
+            guild_id,
             *(member.id for member in selected),
         )
         if rehearsal_active and not rehearsal_allowed:
@@ -5091,20 +5189,20 @@ class Top25Cog(commands.Cog):
             ]
         )
         await self.bot.db.audit(
-            interaction.guild_id,
+            guild_id,
             interaction.user.id,
             "top25.squad_registered",
             f"challenge={challenge_id};side={side}",
         )
         dm_summary = await self.send_teammate_consent_dms(
-            interaction.guild,
+            guild,
             challenge_id,
             side,
             interaction.user,
             [member for member in (*starters, substitute) if member is not None],
         )
         await self.post_case_update(
-            interaction.guild_id,
+            guild_id,
             challenge_id,
             f"👥 {side.title()} 3v3 Squad Registered",
             (
@@ -7577,15 +7675,7 @@ class Top25Cog(commands.Cog):
         if time_row and time_row["scheduled_at"]:
             locked_time_text = self._discord_time_pair(time_row["scheduled_at"])
 
-        view = discord.ui.View(timeout=604800)
-        view.add_item(
-            discord.ui.Button(
-                label="Open Challenge Center",
-                emoji="👥",
-                style=discord.ButtonStyle.link,
-                url=channel_url("challenge_center"),
-            )
-        )
+        view = CaptainSquadDMView(self, challenge_id)
         for user_id in (challenger_id, defender_id):
             member = guild.get_member(user_id)
             if member is None:
@@ -7597,9 +7687,8 @@ class Top25Cog(commands.Cog):
                 title=f"👥 Pick Your 3v3 Squad — Challenge #{challenge_id}",
                 description=(
                     f"**Locked time:** {locked_time_text}\n\n"
-                    "Pick your **two teammates**. The teammate picker opens in the server "
-                    "because Globo Bot must validate rank limits, Cardholder status, and "
-                    "duplicate challenge conflicts.\n\n"
+                    "Pick your **two teammates** using the buttons below. You do **not** "
+                    "need to open the Challenge Center link to finish this step.\n\n"
                     "After you pick them, Globo Bot privately DMs each teammate with the "
                     "match time/date. They press **Accept Spot** or **Decline Spot**. "
                     "If someone declines, pick a replacement until all 6 starters are confirmed."
@@ -10431,6 +10520,57 @@ class Top25Cog(commands.Cog):
                 description="\n".join(description),
                 color=discord.Color.green() if not blocked else discord.Color.orange(),
             ),
+            ephemeral=True,
+        )
+
+    @top25.command(
+        name="notify-captains",
+        description="Staff: resend private squad-pick buttons to active ladder captains.",
+    )
+    async def notify_captains(self, interaction: discord.Interaction) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        if guild is None:
+            await interaction.followup.send(
+                "Run this inside the Globo Sports server.",
+                ephemeral=True,
+            )
+            return
+        rows = await self.bot.db.fetchall(
+            """SELECT c.id,c.challenger_id,c.defender_id
+               FROM challenges c
+               JOIN ladder_challenge_details d ON d.challenge_id=c.id
+               WHERE c.guild_id=?
+                 AND c.status IN ('accepted','scheduled','live')
+                 AND d.scheduled_at IS NOT NULL
+               ORDER BY c.id""",
+            (interaction.guild_id,),
+        )
+        if not rows:
+            await interaction.followup.send(
+                "No active locked-time challenges need captain squad prompts.",
+                ephemeral=True,
+            )
+            return
+        delivered = 0
+        for row in rows:
+            await self.send_captain_squad_prompt_dms(
+                guild,
+                int(row["id"]),
+                int(row["challenger_id"]),
+                int(row["defender_id"]),
+            )
+            delivered += 2
+        await self.bot.db.audit(
+            interaction.guild_id,
+            interaction.user.id,
+            "top25.notify_captains",
+            f"challenges={len(rows)};captain_dms_attempted={delivered}",
+        )
+        await interaction.followup.send(
+            f"✅ Sent fixed squad-pick DM buttons for **{len(rows)}** active challenge(s).",
             ephemeral=True,
         )
 
