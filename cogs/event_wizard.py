@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -160,6 +161,14 @@ class EventWizardCog(commands.Cog):
 
     @tasks.loop(seconds=60)
     async def timing_automation(self):
+        try:
+            await self._timing_automation_tick()
+        except Exception:
+            logging.exception(
+                "Event timing automation failed; it will retry on the next cycle."
+            )
+
+    async def _timing_automation_tick(self):
         now = datetime.now(timezone.utc)
         rows = await self.bot.db.fetchall(
             """SELECT t.id,t.guild_id,t.name,t.status,e.registration_open_at,e.registration_close_at,
@@ -189,9 +198,6 @@ class EventWizardCog(commands.Cog):
                     continue
                 if new_status:
                     await self.bot.db.execute("UPDATE tournaments SET status=? WHERE id=?", (new_status, row["id"]))
-                await self.bot.db.execute(
-                    "INSERT OR IGNORE INTO automation_state(tournament_id,action,executed_at) VALUES(?,?,?)",
-                    (row["id"], action, utc_now()))
                 await self._deliver_announcement(row, action, text)
                 if action.startswith("checkin_"):
                     guild = self.bot.get_guild(row["guild_id"])
@@ -215,6 +221,11 @@ class EventWizardCog(commands.Cog):
                                     ),
                                 )
                                 await cog.refresh_panel(guild, row["id"])
+                # Completion is recorded only after every required side effect
+                # succeeds. A transient failure can therefore retry next cycle.
+                await self.bot.db.execute(
+                    "INSERT OR IGNORE INTO automation_state(tournament_id,action,executed_at) VALUES(?,?,?)",
+                    (row["id"], action, utc_now()))
         await self._retry_failed_announcements()
 
     async def _deliver_announcement(self, event, action: str, text: str) -> None:
@@ -231,8 +242,14 @@ class EventWizardCog(commands.Cog):
         channel = self.bot.get_channel(int(channel_text)) if channel_text else None
         attempts = 1
         previous = await self.bot.db.fetchone(
-            "SELECT attempts FROM announcement_deliveries WHERE tournament_id=? AND action=?",
+            """SELECT attempts,status FROM announcement_deliveries
+               WHERE tournament_id=? AND action=?""",
             (event["id"], action))
+        # A retry may be finishing a later side effect after the announcement
+        # was already delivered. Never post the same lifecycle announcement
+        # twice.
+        if previous and previous["status"] == "sent":
+            return
         if previous:
             attempts = previous["attempts"] + 1
         status, message_id, error = "skipped", None, None

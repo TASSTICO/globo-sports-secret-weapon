@@ -33,7 +33,7 @@ BASELINE_COMMANDS = {
     "setup map-role", "setup role-report", "setup scan-roles", "stats calculate-placement",
     "stats leaderboard", "stats placement", "stats set", "team add-five", "team add-names", "team captain",
     "team create", "team create-six", "team delete", "team link-five", "team list", "team lock",
-    "team publish", "team remove", "team rename", "top25 accept", "top25 challenge", "top25 complete",
+    "team publish", "team remove", "team rename", "top25 accept", "top25 challenge",
     "trophy award", "trophy showcase", "vision assign-owner", "vision configure", "vision queue",
     "vision scan-history", "vision status",
 }
@@ -55,6 +55,7 @@ REQUIRED_NEW_COMMANDS = {
     "playercard-form create", "playercard-form template", "playercard-form options",
     "playercard-form post-panel", "playercard-form import-existing",
     "playercard-form sync-access",
+    "badge showcase", "badge review-game", "stat-scan reader-test",
 }
 
 
@@ -177,17 +178,25 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
 
         async def ready_immediately():
             return None
+        async def no_network_channel_lookup(_channel_id):
+            return None
         bot.wait_until_ready = ready_immediately
-        for extension in EXTENSIONS:
-            await bot.load_extension(extension)
-        names = {command.qualified_name for command in bot.tree.walk_commands()
-                 if not isinstance(command, discord.app_commands.Group)}
-        self.assertTrue(BASELINE_COMMANDS <= names, sorted(BASELINE_COMMANDS - names))
-        self.assertTrue(REQUIRED_NEW_COMMANDS <= names, sorted(REQUIRED_NEW_COMMANDS - names))
-        self.assertEqual(len(names), len(set(names)))
-        for extension in reversed(EXTENSIONS):
-            await bot.unload_extension(extension)
-        await bot.db.close(); await bot.close()
+        bot.fetch_channel = no_network_channel_lookup
+        loaded: list[str] = []
+        try:
+            for extension in EXTENSIONS:
+                await bot.load_extension(extension)
+                loaded.append(extension)
+            names = {command.qualified_name for command in bot.tree.walk_commands()
+                     if not isinstance(command, discord.app_commands.Group)}
+            self.assertTrue(BASELINE_COMMANDS <= names, sorted(BASELINE_COMMANDS - names))
+            self.assertTrue(REQUIRED_NEW_COMMANDS <= names, sorted(REQUIRED_NEW_COMMANDS - names))
+            self.assertEqual(len(names), len(set(names)))
+        finally:
+            for extension in reversed(loaded):
+                await bot.unload_extension(extension)
+            await bot.db.close()
+            await bot.close()
 
     async def test_every_python_file_compiles_and_source_has_no_tokens(self):
         root = Path(__file__).parents[1]

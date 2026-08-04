@@ -24,12 +24,29 @@ from server_architecture import channel_id
 DEFAULT_STAT_REVIEW_CHANNEL_ID = channel_id("commissioner_review")
 MATCH_RESULTS_CHANNEL_ID = channel_id("submit_results")
 SUPPORTED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+SUPPORTED_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
 LOGGER = logging.getLogger(__name__)
 
 
 def normalized(value: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", value.casefold()).split())
+
+
+def is_image_attachment(attachment: discord.Attachment) -> bool:
+    """Recognize Discord images even when the CDN omits MIME metadata."""
+    content_type = (attachment.content_type or "").casefold().split(";", 1)[0]
+    if content_type:
+        if content_type in SUPPORTED_IMAGE_TYPES:
+            return True
+        # Discord sometimes serves uploads as generic binary data. Only those
+        # should fall back to the filename; a known unsupported image format
+        # (for example HEIC) must remain quarantined for staff conversion.
+        if content_type != "application/octet-stream":
+            return False
+    return (attachment.filename or "").casefold().endswith(
+        SUPPORTED_IMAGE_SUFFIXES
+    )
 
 
 def individual_game_number(context: str) -> int | None:
@@ -55,6 +72,110 @@ def json_object(text: str) -> dict:
         if start >= 0 and end > start:
             text = text[start:end + 1]
     return json.loads(text)
+
+
+READER_TEST_FIELDS = ("goals", "assists", "interceptions", "saves", "mvps")
+
+
+def validate_reader_rehearsal(data: dict) -> tuple[dict[str, list[dict]], list[str]]:
+    """Validate a non-mutating 5v5 reader result against visible invariants."""
+    teams: dict[str, list[dict]] = {}
+    problems: list[str] = []
+    all_names: set[str] = set()
+    for side in ("home", "away"):
+        section = data.get(side)
+        if not isinstance(section, dict):
+            problems.append(f"{side.title()} team was not returned.")
+            teams[side] = []
+            continue
+        raw_players = section.get("players")
+        if not isinstance(raw_players, list):
+            problems.append(f"{side.title()} player rows were not returned.")
+            teams[side] = []
+            continue
+        clean: list[dict] = []
+        for number, item in enumerate(raw_players, 1):
+            if not isinstance(item, dict):
+                problems.append(f"{side.title()} row {number} is invalid.")
+                continue
+            name = str(item.get("name", "")).strip()
+            key = normalized(name)
+            if not name:
+                problems.append(f"{side.title()} row {number} has no player name.")
+                continue
+            if key in all_names:
+                problems.append(f"Duplicate player row: {name}.")
+                continue
+            try:
+                values = {
+                    field: int(item[field])
+                    for field in READER_TEST_FIELDS
+                }
+                confidence = min(
+                    1.0,
+                    max(0.0, float(item.get("confidence", 0) or 0)),
+                )
+            except (KeyError, TypeError, ValueError):
+                problems.append(f"{name} has an unreadable or missing stat.")
+                continue
+            if any(value < 0 or value > 99 for value in values.values()):
+                problems.append(f"{name} has an implausible stat value.")
+                continue
+            if values["mvps"] not in (0, 1):
+                problems.append(f"{name} has an invalid MVP value.")
+                continue
+            all_names.add(key)
+            clean.append({"name": name[:100], **values, "confidence": confidence})
+        teams[side] = clean
+        if len(clean) != 5:
+            problems.append(
+                f"{side.title()} contains {len(clean)}/5 safe player rows."
+            )
+        raw_score = section.get("score")
+        goal_total = sum(player["goals"] for player in clean)
+        if raw_score in (None, "", "unknown", "unreadable"):
+            problems.append(
+                f"{side.title()} top scoreboard was not confidently read. "
+                f"Extracted player goals total {goal_total}."
+            )
+        else:
+            try:
+                visible_score = int(raw_score)
+            except (TypeError, ValueError):
+                problems.append(
+                    f"{side.title()} score `{raw_score}` is unreadable. "
+                    f"Extracted player goals total {goal_total}."
+                )
+            else:
+                if visible_score < goal_total:
+                    problems.append(
+                        f"{side.title()} player goals total {goal_total}, "
+                        f"but the visible scoreboard shows {visible_score}; "
+                        "this does not reconcile. This is likely a reader "
+                        "error and needs staff review."
+                    )
+                elif visible_score > goal_total:
+                    problems.append(
+                        f"{side.title()} visible scoreboard shows {visible_score}, "
+                        f"but extracted player goals total {goal_total}; "
+                        "this does not reconcile. Possible own goal or missing "
+                        "scorer; staff review is required."
+                    )
+    if sum(player["mvps"] for rows in teams.values() for player in rows) != 1:
+        problems.append("The screenshot must contain exactly one visible MVP.")
+    confidence = min(
+        (
+            player["confidence"]
+            for rows in teams.values()
+            for player in rows
+        ),
+        default=0.0,
+    )
+    if confidence < 0.90:
+        problems.append(
+            f"Lowest player confidence is {confidence:.0%}; 90% is required."
+        )
+    return teams, problems
 
 
 class DiscordPlayerSearch(discord.ui.UserSelect):
@@ -542,7 +663,7 @@ class AutomaticEvidenceRouteView(discord.ui.View):
             [
                 item
                 for item in source.attachments
-                if (item.content_type or "").casefold().startswith("image/")
+                if is_image_attachment(item)
             ]
         )
         choices = cog.automatic_ladder_outcomes(games)
@@ -992,7 +1113,7 @@ class StatScannerCog(commands.Cog):
     @staticmethod
     def attachment_problem(attachment: discord.Attachment) -> str | None:
         content_type = (attachment.content_type or "").casefold().split(";", 1)[0]
-        if content_type not in SUPPORTED_IMAGE_TYPES:
+        if not is_image_attachment(attachment):
             return (
                 f"`{attachment.filename}` uses unsupported type "
                 f"`{content_type or 'unknown'}`"
@@ -1073,7 +1194,7 @@ class StatScannerCog(commands.Cog):
                 else:
                     unresolved += 1
                     key = f"{batch['id']}:{row['row_number']}"
-                    label = f"⚠️ {row['detected_name']}"
+                    label = f"⚠ï¸ {row['detected_name']}"
                 total = totals.setdefault(
                     key,
                     {
@@ -1103,7 +1224,7 @@ class StatScannerCog(commands.Cog):
             title=(
                 f"✅ MATCH {match_id} PLAYER STATS — READY"
                 if ready
-                else f"⚠️ MATCH {match_id} PLAYER STATS — PAIR NAMES"
+                else f"⚠ï¸ MATCH {match_id} PLAYER STATS — PAIR NAMES"
             ),
             description=(
                 f"**{match['team1_name']} vs {match['team2_name']}**\n"
@@ -1307,7 +1428,7 @@ class StatScannerCog(commands.Cog):
             title=(
                 f"❌ Match {batch['match_id']} · Batch {batch_id} — FAILED SCAN"
                 if failed
-                else f"⚠️ Match {batch['match_id']} · Batch {batch_id} — NEEDS PAIRING"
+                else f"⚠ï¸ Match {batch['match_id']} · Batch {batch_id} — NEEDS PAIRING"
                 if warning
                 else f"📊 Match {batch['match_id']} · Batch {batch_id} — READY TO CHECK"
             ),
@@ -1350,7 +1471,7 @@ class StatScannerCog(commands.Cog):
         if rows:
             preview = []
             for row in rows[:10]:
-                owner = f"<@{row['user_id']}>" if row["user_id"] else "⚠️ unresolved"
+                owner = f"<@{row['user_id']}>" if row["user_id"] else "⚠ï¸ unresolved"
                 preview.append(
                     f"**{row['detected_name']}** → {owner} | "
                     f"⚽{row['goals']} 🎯{row['assists']} "
@@ -1421,7 +1542,14 @@ class StatScannerCog(commands.Cog):
                 "number into an adjacent column and never invent a number. Every returned "
                 "row must explicitly contain every requested numeric field. If any value "
                 "cannot be read, omit that player row so staff review detects the missing player. "
-                "Return only JSON with this shape: {\"players\":[{\"name\":string,\"team\":string,"
+                "Also read the visible top scoreboard if it is present. Map that score to "
+                "the official team order from this match, not just HOME/AWAY labels. "
+                "If the top score is hidden or unsafe, return null for that score. "
+                "Own goals can make a team's visible scoreboard total higher than its "
+                "credited player goals; do not invent an individual scorer to force totals to match. "
+                "Return only JSON with this shape: {\"scoreboard\":{\"team1_score\":integer|null,"
+                "\"team2_score\":integer|null,\"confidence\":0..1},"
+                "\"players\":[{\"name\":string,\"team\":string,"
                 "\"goals\":integer,\"assists\":integer,\"interceptions\":integer,\"saves\":integer,"
                 "\"mvps\":integer,\"confidence\":0..1}],\"confidence\":0..1}."
             ),
@@ -1483,6 +1611,39 @@ class StatScannerCog(commands.Cog):
             raise ValueError("No usable player rows were detected")
         return clean, min(1.0, max(0.0, float(data.get("confidence", 0) or 0))), raw
 
+    @staticmethod
+    def _scoreboard_from_raw_result(raw_result: str) -> dict | None:
+        if not raw_result:
+            return None
+        try:
+            data = json_object(raw_result)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        scoreboard = data.get("scoreboard")
+        if not isinstance(scoreboard, dict):
+            return None
+
+        def safe_int(value):
+            if value is None or value == "":
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
+        team1_score = safe_int(scoreboard.get("team1_score"))
+        team2_score = safe_int(scoreboard.get("team2_score"))
+        if team1_score is None and team2_score is None:
+            return None
+        try:
+            confidence = float(scoreboard.get("confidence", data.get("confidence", 0)) or 0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        return {
+            "team1_score": team1_score,
+            "team2_score": team2_score,
+            "confidence": min(1.0, max(0.0, confidence)),
+        }
     async def _candidates(self, match) -> list[dict]:
         roster = await self.bot.db.fetchall(
             """SELECT r.user_id,r.display_name,r.team_id FROM roster_members r
@@ -1807,7 +1968,7 @@ class StatScannerCog(commands.Cog):
         if not channel:
             return
         embed = discord.Embed(
-            title="⚠️ Evidence needs matchup review",
+            title="⚠ï¸ Evidence needs matchup review",
             description=(
                 f"[Open original post]({message.jump_url})\n"
                 f"Submitted by: {message.author.mention}\n"
@@ -1858,11 +2019,11 @@ class StatScannerCog(commands.Cog):
         images = [
             item
             for item in attachments
-            if (item.content_type or "").casefold().startswith("image/")
+            if is_image_attachment(item)
         ]
         if len(images) != len(attachments) or not images or len(images) > 3:
             await message.reply(
-                "⚠️ Ladder evidence accepts **1–3 image files only**. "
+                "⚠ï¸ Ladder evidence accepts **1–3 image files only**. "
                 "No tournament stat batch was created.",
                 mention_author=False,
             )
@@ -1874,7 +2035,7 @@ class StatScannerCog(commands.Cog):
         )
         if not score_match:
             await message.reply(
-                f"⚠️ Add the Challenger–Defender series score, for example "
+                f"⚠ï¸ Add the Challenger–Defender series score, for example "
                 f"`Challenge #{challenge_id} — 2-1`.\n"
                 "No tournament stat batch was created.",
                 mention_author=False,
@@ -1887,7 +2048,7 @@ class StatScannerCog(commands.Cog):
             or min(challenger_score, defender_score) not in (0, 1)
         ):
             await message.reply(
-                "⚠️ A Best-of-3 ladder score must be **2–0, 0–2, 2–1, or 1–2**. "
+                "⚠ï¸ A Best-of-3 ladder score must be **2–0, 0–2, 2–1, or 1–2**. "
                 "No tournament stat batch was created.",
                 mention_author=False,
             )
@@ -1895,7 +2056,7 @@ class StatScannerCog(commands.Cog):
         required = challenger_score + defender_score
         if len(images) != required:
             await message.reply(
-                f"⚠️ This **{challenger_score}–{defender_score}** series requires "
+                f"⚠ï¸ This **{challenger_score}–{defender_score}** series requires "
                 f"exactly **{required} screenshots**; you attached **{len(images)}**.\n"
                 "No tournament stat batch was created.",
                 mention_author=False,
@@ -1922,6 +2083,30 @@ class StatScannerCog(commands.Cog):
             await message.reply(
                 "❌ Only the Challenger or Defender captain can submit this evidence. "
                 "No tournament stat batch was created.",
+                mention_author=False,
+            )
+            return
+        if challenge["status"] == "awaiting_review":
+            active_package = await self.bot.db.fetchone(
+                """SELECT id,source_channel_id,source_message_id
+                   FROM ladder_evidence_packages
+                   WHERE challenge_id=? AND active=1 AND status='pending'
+                   ORDER BY id DESC LIMIT 1""",
+                (challenge_id,),
+            )
+            original_link = ""
+            if active_package:
+                original_link = (
+                    "\n[Open the registered submission]("
+                    f"https://discord.com/channels/{message.guild.id}/"
+                    f"{active_package['source_channel_id']}/"
+                    f"{active_package['source_message_id']})"
+                )
+            await message.reply(
+                f"✅ Challenge **#{challenge_id}** is already registered and "
+                f"awaiting staff approval.{original_link}\n"
+                "This repost was ignored, so no screenshots or statistics were "
+                "counted twice.",
                 mention_author=False,
             )
             return
@@ -2148,6 +2333,19 @@ class StatScannerCog(commands.Cog):
                 )
                 return
 
+        badge_summary = (
+            "⚠ï¸ Hidden badge scan is unavailable; staff can review the game rows."
+        )
+        badge_cog = self.bot.get_cog("ChallengeBadgeCog")
+        if badge_cog:
+            try:
+                badge_summary = await badge_cog.extract_package_stats(package_id)
+            except Exception:
+                LOGGER.exception(
+                    "Challenge badge scan failed for package %s",
+                    package_id,
+                )
+
         top25 = self.bot.get_cog("Top25Cog")
         if top25:
             await top25.post_case_update(
@@ -2162,6 +2360,7 @@ class StatScannerCog(commands.Cog):
                     f"**Submitted by:** {message.author.mention}\n"
                     f"**Evidence package:** `P{package_id} · Revision {revision}`\n"
                     f"[Open original submission]({message.jump_url})\n\n"
+                    f"{badge_summary}\n\n"
                     "No ladder rank or statistic changes until staff approval."
                 ),
                 discord.Color.orange(),
@@ -2171,6 +2370,7 @@ class StatScannerCog(commands.Cog):
         await message.reply(
             f"✅ Connected to **Challenge #{challenge_id}** as ladder evidence.\n"
             f"📸 Package **P{package_id}** · {len(images)} unique screenshots\n"
+            f"{badge_summary}\n"
             "📋 Routed to staff review · No tournament stat batch was created.",
             mention_author=False,
         )
@@ -2189,21 +2389,37 @@ class StatScannerCog(commands.Cog):
             or message.channel.id != MATCH_RESULTS_CHANNEL_ID
         ):
             return
-        challenge_prefix = None if force_tournament else re.match(
-            r"^\s*challenge\s*#\s*(\d+)\b",
-            message.content or "",
+        if not force_tournament:
+            already_registered = await self.bot.db.fetchone(
+                """SELECT 1 FROM competition_evidence
+                   WHERE guild_id=? AND source_message_id=?
+                     AND competition_type='ladder'
+                     AND state NOT IN ('REJECTED','VOID')
+                   LIMIT 1""",
+                (message.guild.id, message.id),
+            )
+            if already_registered:
+                return
+        clean_content = (
+            (message.content or "")
+            .replace("\u200b", "")
+            .replace("\ufeff", "")
+        )
+        challenge_prefix = None if force_tournament else re.search(
+            r"(?:^|[\r\n])\s*(?:⚔️?\s*)?challenge\s*#\s*(\d+)\b",
+            clean_content,
             re.I,
         )
         if challenge_prefix:
             challenge_id = int(challenge_prefix.group(1))
-            remainder = (message.content or "")[challenge_prefix.end():]
+            remainder = clean_content[challenge_prefix.end():]
             score_present = re.search(
                 r"\b[012]\s*[-–]\s*[012]\b", remainder
             )
             challenge_images = [
                 item
                 for item in message.attachments
-                if (item.content_type or "").casefold().startswith("image/")
+                if is_image_attachment(item)
             ]
             if not score_present and len(challenge_images) in (2, 3):
                 if message.id in self._pending_intake_choices:
@@ -2226,7 +2442,7 @@ class StatScannerCog(commands.Cog):
             return
         images = [
             item for item in message.attachments
-            if (item.content_type or "").casefold().startswith("image/")
+            if is_image_attachment(item)
         ][:4]
         if not images:
             return
@@ -2246,7 +2462,7 @@ class StatScannerCog(commands.Cog):
             )
             if len(live_challenges) > 1:
                 await message.reply(
-                    "⚠️ More than one live ladder challenge is linked to you. "
+                    "⚠ï¸ More than one live ladder challenge is linked to you. "
                     "Nothing was processed. Staff must correct the duplicate "
                     "active challenge before these screenshots can be routed.",
                     mention_author=False,
@@ -2349,7 +2565,7 @@ class StatScannerCog(commands.Cog):
             await self._post_unmatched_ticket(message, images, reason)
             return
             await message.reply(
-                "⚠️ I could not safely match these images to the schedule. "
+                "⚠ï¸ I could not safely match these images to the schedule. "
                 "Please repost them with `Match NUMBER` in the message, for example "
                 "`Match 3`.",
                 mention_author=False,
@@ -2455,6 +2671,13 @@ class StatScannerCog(commands.Cog):
                 channel = await self.bot.fetch_channel(MATCH_RESULTS_CHANNEL_ID)
             except Exception:
                 return
+        if channel is None or not hasattr(channel, "history"):
+            LOGGER.warning(
+                "Screenshot backfill skipped because Match Results channel %s "
+                "is unavailable.",
+                MATCH_RESULTS_CHANNEL_ID,
+            )
+            return
         failed = await self.bot.db.fetchall(
             """SELECT b.id,b.source_message_id FROM stat_scan_batches b
                WHERE b.status='pending' AND b.source_message_id IS NOT NULL
@@ -2474,9 +2697,13 @@ class StatScannerCog(commands.Cog):
             await self.bot.db.execute(
                 "DELETE FROM stat_scan_batches WHERE id=?", (row["id"],)
             )
-        async for message in channel.history(limit=None, oldest_first=True):
+        # Recheck only the newest unresolved intake window. Newest-first
+        # lets a just-posted Best-of-3 package recover immediately after a
+        # hotfix/restart instead of waiting behind the full channel history.
+        # Source-message and evidence hashes make this pass idempotent.
+        async for message in channel.history(limit=100, oldest_first=False):
             await self.on_message(message)
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.20)
         guild_id = channel.guild.id
         await self.bot.db.set_setting(
             guild_id, "screenshot_backfill_complete", utc_now()
@@ -2741,6 +2968,140 @@ class StatScannerCog(commands.Cog):
     async def before_evidence_queue_watchdog(self) -> None:
         await self.bot.wait_until_ready()
 
+    @scan.command(
+        name="reader-test",
+        description="Staff: safely test one 5v5 screenshot without changing data.",
+    )
+    async def reader_test(
+        self,
+        interaction: discord.Interaction,
+        screenshot: discord.Attachment,
+    ) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        problem = self.attachment_problem(screenshot)
+        if problem:
+            await interaction.followup.send(
+                f"❌ Reader rehearsal stopped safely: {problem}\n"
+                "No database information was changed.",
+                ephemeral=True,
+            )
+            return
+        if not settings.openai_api_key:
+            await interaction.followup.send(
+                "❌ `OPENAI_API_KEY` is not configured. No data was changed.",
+                ephemeral=True,
+            )
+            return
+        try:
+            from openai import AsyncOpenAI
+
+            client = AsyncOpenAI(
+                api_key=settings.openai_api_key,
+                timeout=90.0,
+                max_retries=2,
+            )
+            response = await client.responses.create(
+                model=settings.openai_vision_model,
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": (
+                                    "This is a non-mutating accuracy rehearsal. "
+                                    "Read one Rematch 5v5 MATCH STATS screenshot. "
+                                    "Return exactly five visible HOME rows and five "
+                                    "visible AWAY rows. Read only Goal, Assist, "
+                                    "Interception, Save, and the visible MVP marker. "
+                                    "Ignore Pass, Score points, jersey-number boxes, "
+                                    "stars on individual stat cells, and Total match "
+                                    "rows. Read the final match score only from the "
+                                    "top-center scoreboard beside the timer; do not "
+                                    "use the zeroes in the Goal column as team scores. "
+                                    "If the top-center score cannot be read with high "
+                                    "confidence, set that side's score to null. Own "
+                                    "goals may make the visible score higher than "
+                                    "tracked player goals. Never invent a name or "
+                                    "value. Return only "
+                                    "JSON: {\"home\":{\"score\":integer,\"players\":["
+                                    "{\"name\":string,\"goals\":integer,"
+                                    "\"assists\":integer,\"interceptions\":integer,"
+                                    "\"saves\":integer,\"mvps\":0|1,"
+                                    "\"confidence\":0..1}]},\"away\":{\"score\":"
+                                    "integer,\"players\":[same shape]}}."
+                                ),
+                            },
+                            {
+                                "type": "input_image",
+                                "image_url": screenshot.url,
+                                "detail": "high",
+                            },
+                        ],
+                    }
+                ],
+            )
+            data = json_object(response.output_text)
+            teams, problems = validate_reader_rehearsal(data)
+        except Exception as exc:
+            LOGGER.exception("Reader rehearsal failed")
+            await interaction.followup.send(
+                f"❌ Reader rehearsal failed safely: `{type(exc).__name__}`.\n"
+                "No database information was changed.",
+                ephemeral=True,
+            )
+            return
+
+        embed = discord.Embed(
+            title="🧪 5v5 Screenshot Reader — Safe Rehearsal",
+            description=(
+                "This report is **read-only**. It did not create a stat batch, "
+                "change a match, update a player, or award a badge."
+            ),
+            color=(
+                discord.Color.green()
+                if not problems
+                else discord.Color.orange()
+            ),
+            timestamp=datetime.now(timezone.utc),
+        )
+        for side in ("home", "away"):
+            rows = teams.get(side, [])
+            lines = [
+                (
+                    f"**{player['name']}** — ⚽{player['goals']} "
+                    f"🎯{player['assists']} 🛡️{player['interceptions']} "
+                    f"🧤{player['saves']} ⭐{player['mvps']} "
+                    f"· {player['confidence']:.0%}"
+                )
+                for player in rows
+            ]
+            embed.add_field(
+                name=f"{'🏠 HOME' if side == 'home' else '✈️ AWAY'} — {len(rows)}/5",
+                value="\n".join(lines)[:1024] or "No safe rows detected.",
+                inline=False,
+            )
+        embed.add_field(
+            name="Certification Result",
+            value=(
+                "✅ **PASS** — ten rows, visible goals, one MVP, and confidence "
+                "all reconcile. Compare every displayed value with the image."
+                if not problems
+                else "⚠ï¸ **REVIEW REQUIRED**\n"
+                + "\n".join(f"• {item}" for item in problems)[:900]
+            ),
+            inline=False,
+        )
+        embed.set_footer(
+            text="Globo Sports • Reader certification • Zero database writes"
+        )
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True,
+        )
+
     @scan.command(name="submit", description="Extract a full player-stat batch from up to four screenshots.")
     async def submit(self, interaction: discord.Interaction, match_id: int, screenshot1: discord.Attachment,
                      screenshot2: discord.Attachment | None = None,
@@ -2775,7 +3136,7 @@ class StatScannerCog(commands.Cog):
             )
             ticket = await self.post_batch_ticket(batch_id, warning=warning)
             await interaction.followup.send(
-                f"⚠️ Batch `{batch_id}` could not be rendered safely and was "
+                f"⚠ï¸ Batch `{batch_id}` could not be rendered safely and was "
                 f"quarantined for staff review."
                 f"{f' Ticket: {ticket}' if ticket else ''}",
                 ephemeral=True,
@@ -2800,7 +3161,7 @@ class StatScannerCog(commands.Cog):
             )
             ticket = await self.post_batch_ticket(batch_id, warning=warning)
             await interaction.followup.send(
-                f"⚠️ Extraction failed, so batch `{batch_id}` was quarantined "
+                f"⚠ï¸ Extraction failed, so batch `{batch_id}` was quarantined "
                 f"for staff review.{f' Ticket: {ticket}' if ticket else ''}",
                 ephemeral=True,
             )
@@ -2845,7 +3206,7 @@ class StatScannerCog(commands.Cog):
             "SELECT * FROM stat_scan_rows WHERE batch_id=? ORDER BY row_number", (batch_id,))
         lines = []
         for row in rows:
-            owner = f"<@{row['user_id']}>" if row["user_id"] else "⚠️ unresolved"
+            owner = f"<@{row['user_id']}>" if row["user_id"] else "⚠ï¸ unresolved"
             lines.append(f"`{row['row_number']:02}` **{row['detected_name']}** → {owner} | "
                          f"G{row['goals']} A{row['assists']} I{row['interceptions']} "
                          f"S{row['saves']} M{row['mvps']} · {row['confidence']:.0%}")
@@ -2955,6 +3316,45 @@ class StatScannerCog(commands.Cog):
         unusual = [str(row["row_number"]) for row in rows if max(row["goals"], row["assists"], row["interceptions"], row["saves"], row["mvps"]) > 99]
         if unusual:
             warnings.append("Unusually high values: " + ", ".join(unusual))
+        scoreboard = self._scoreboard_from_raw_result(batch["raw_result"])
+        if scoreboard:
+            if scoreboard["confidence"] < 0.70:
+                warnings.append(
+                    "Top scoreboard was read below review confidence; staff should confirm the series/game score."
+                )
+            else:
+                goal_totals = {
+                    int(match["team1_id"]): sum(
+                        int(row["goals"] or 0)
+                        for row in rows
+                        if row["team_id"] and int(row["team_id"]) == int(match["team1_id"])
+                    ),
+                    int(match["team2_id"]): sum(
+                        int(row["goals"] or 0)
+                        for row in rows
+                        if row["team_id"] and int(row["team_id"]) == int(match["team2_id"])
+                    ),
+                }
+                for team_id, team_name, visible_score in (
+                    (int(match["team1_id"]), match["team1_name"], scoreboard["team1_score"]),
+                    (int(match["team2_id"]), match["team2_name"], scoreboard["team2_score"]),
+                ):
+                    if visible_score is None:
+                        continue
+                    player_goals = goal_totals.get(team_id, 0)
+                    if visible_score > player_goals:
+                        warnings.append(
+                            f"Possible own goal for {team_name}: screenshot scoreboard shows "
+                            f"{visible_score}, credited player goals total {player_goals}; "
+                            "this does not reconcile. Confirm the match score without "
+                            "inventing a scorer."
+                        )
+                    elif visible_score < player_goals:
+                        warnings.append(
+                            f"{team_name} player goals exceed the screenshot scoreboard: "
+                            f"players total {player_goals}, scoreboard shows {visible_score}; "
+                            "this does not reconcile. This is likely a stat read error."
+                        )
         evidence_rows = await self.bot.db.fetchall(
             """SELECT quarantine_reasons FROM competition_evidence
                WHERE stat_batch_id=? AND state='NEEDS_REVIEW'""",
@@ -2998,7 +3398,7 @@ class StatScannerCog(commands.Cog):
         if not batch:
             await interaction.response.send_message("Batch not found.", ephemeral=True); return
         warnings = await self._batch_warnings(batch, rows)
-        text = "✅ **Ready for staff approval.**" if not warnings else "\n".join(f"⚠️ {warning}" for warning in warnings)
+        text = "✅ **Ready for staff approval.**" if not warnings else "\n".join(f"⚠ï¸ {warning}" for warning in warnings)
         await interaction.response.send_message(embed=discord.Embed(title=f"Batch {batch_id} Validation", description=text[:4000], color=discord.Color.green() if not warnings else discord.Color.orange()), ephemeral=True)
 
     @scan.command(name="event-audit", description="Confirm every completed match has one approved stat batch.")
@@ -3014,7 +3414,7 @@ class StatScannerCog(commands.Cog):
             ready &= ok
             lines.append(f"{'✅' if ok else '❌'} Match `{match['id']}` • {match['a_name']} vs {match['b_name']} • score `{match['status']}` • stats `{approved} approved/{pending} pending`")
         title="Event Stats Complete" if ready else "Event Stats Need Attention"
-        await interaction.response.send_message(embed=discord.Embed(title=f"{'✅' if ready else '⚠️'} {title}",description="\n".join(lines)[:4000],color=discord.Color.green() if ready else discord.Color.orange()),ephemeral=True)
+        await interaction.response.send_message(embed=discord.Embed(title=f"{'✅' if ready else '⚠ï¸'} {title}",description="\n".join(lines)[:4000],color=discord.Color.green() if ready else discord.Color.orange()),ephemeral=True)
 
     @scan.command(name="export", description="Export approved event totals as a CSV safety copy.")
     async def export(self, interaction: discord.Interaction, tournament_id: int):
@@ -3768,3 +4168,4 @@ class StatScannerCog(commands.Cog):
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(StatScannerCog(bot))
+

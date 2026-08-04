@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import logging
@@ -76,6 +77,8 @@ EXTENSIONS = [
     "cogs.staff_recruitment",
     "cogs.server_layout",
     "cogs.content_library",
+    "cogs.challenge_badges",
+    "cogs.top25_roles",
 ]
 
 intents = discord.Intents.default()

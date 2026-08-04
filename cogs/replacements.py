@@ -227,7 +227,8 @@ class ReplacementCog(commands.Cog):
                 )
                 self.bot.add_view(view)
                 try:
-                    await member.send(
+                    await self.bot.db.send_player_dm(
+                        member,
                         "⏳ Your Globo Sports substitute priority window is open.\n"
                         f"Accept or decline here: {message.jump_url}"
                     )

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,14 @@ ROLE_NAME = "⚽ Group Up Ping"
 EASTERN = ZoneInfo("America/New_York")
 DISCORD_BULK_DELETE_WINDOW = timedelta(days=13, hours=23)
 MAX_CLEANUP_MESSAGES = 500
+GROUP_UP_PING_COOLDOWN = timedelta(minutes=5)
+PITCH_NAME_HINTS = (
+    "barca", "neo tokyo", "the yard", "yard",
+    "parkside", "rooftop", "live", "pitch",
+)
+PITCH_EXCLUDE_HINTS = (
+    "onboarding", "help", "waiting", "booth", "staff", "clubhouse",
+)
 
 
 class GroupUpView(discord.ui.View):
@@ -48,6 +56,18 @@ class GroupUpView(discord.ui.View):
         self, interaction: discord.Interaction, _: discord.ui.Button
     ) -> None:
         await self.cog.change_role(interaction, enabled=False)
+
+    @discord.ui.button(
+        label="Summon Players",
+        emoji="📣",
+        style=discord.ButtonStyle.primary,
+        custom_id="globo:group-up:active-pitch",
+    )
+    async def active_pitch(
+        self, interaction: discord.Interaction, _: discord.ui.Button
+    ) -> None:
+        await self.cog.ping_active_pitch(interaction)
+
 
 
 class ChannelCleanupConfirmView(discord.ui.View):
@@ -192,6 +212,15 @@ class GroupUpCog(commands.Cog):
             ),
             inline=False,
         )
+        embed.add_field(
+            name="📣 Summon Players",
+            value=(
+                "If players are already in a pitch voice channel, press "
+                "**Summon Players**. Globo Bot will ping only players who "
+                "enabled notifications and show the active pitch plus who is inside."
+            ),
+            inline=False,
+        )
         embed.set_footer(text="Globo Sports • Optional notifications • Change anytime")
         return embed
 
@@ -219,6 +248,136 @@ class GroupUpCog(commands.Cog):
             guild.id, "group_up_channel_id", str(channel.id)
         )
         return message
+
+    @staticmethod
+    def _normalized_name(value: str) -> str:
+        import re
+
+        return " ".join(
+            re.sub(r"[^a-z0-9]+", " ", value.casefold()).split()
+        )
+
+    def active_pitch_channels(
+        self,
+        guild: discord.Guild,
+    ) -> list[discord.VoiceChannel | discord.StageChannel]:
+        channels: list[discord.VoiceChannel | discord.StageChannel] = []
+        for channel in [*guild.voice_channels, *guild.stage_channels]:
+            name = self._normalized_name(channel.name)
+            category_name = (
+                self._normalized_name(channel.category.name)
+                if channel.category
+                else ""
+            )
+            combined = f"{category_name} {name}".strip()
+            if any(hint in combined for hint in PITCH_EXCLUDE_HINTS):
+                continue
+            if any(hint in combined for hint in PITCH_NAME_HINTS):
+                human_members = [member for member in channel.members if not member.bot]
+                if human_members:
+                    channels.append(channel)
+        channels.sort(
+            key=lambda item: (
+                len([member for member in item.members if not member.bot]),
+                item.position,
+            ),
+            reverse=True,
+        )
+        return channels
+
+    async def ping_active_pitch(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "This button only works inside Globo Sports.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        role = await self.get_or_create_role(interaction.guild)
+        configured = await self.bot.db.get_setting(
+            interaction.guild.id, "group_up_channel_id"
+        )
+        destination_id = int(configured) if configured else DEFAULT_GROUP_UP_CHANNEL_ID
+        destination = interaction.guild.get_channel(destination_id)
+        if not isinstance(destination, discord.TextChannel):
+            await interaction.followup.send(
+                "I cannot find the Group Up text channel.",
+                ephemeral=True,
+            )
+            return
+
+        now = datetime.now(timezone.utc)
+        cooldown_key = f"group_up_active_pitch_ping_last:{interaction.guild.id}"
+        last_value = await self.bot.db.get_setting(interaction.guild.id, cooldown_key)
+        if last_value:
+            try:
+                last = datetime.fromisoformat(last_value)
+                remaining = GROUP_UP_PING_COOLDOWN - (
+                    now - last.astimezone(timezone.utc)
+                )
+                if remaining.total_seconds() > 0:
+                    await interaction.followup.send(
+                        "📣 Active pitch ping is cooling down. Try again in "
+                        f"**{int(remaining.total_seconds() // 60) + 1} minute(s)**.",
+                        ephemeral=True,
+                    )
+                    return
+            except ValueError:
+                pass
+
+        active = self.active_pitch_channels(interaction.guild)
+        if not active:
+            await interaction.followup.send(
+                "No active pitch voice channel has players in it right now.",
+                ephemeral=True,
+            )
+            return
+        pitch = active[0]
+        players = [member for member in pitch.members if not member.bot]
+        player_lines = "\n".join(f"• {member.mention}" for member in players[:20])
+        if len(players) > 20:
+            player_lines += f"\n• +{len(players) - 20} more"
+        embed = discord.Embed(
+            title="📣 GLOBO SPORTS — ACTIVE PITCH",
+            description=(
+                f"{role.mention}\n\n"
+                f"**{len(players)} player(s)** are currently active in {pitch.mention}."
+            ),
+            color=discord.Color.green(),
+            timestamp=now,
+        )
+        embed.add_field(name="🎙️ Active Pitch", value=pitch.mention, inline=True)
+        embed.add_field(name="👥 Players Inside", value=str(len(players)), inline=True)
+        embed.add_field(
+            name="⚽ Current Players",
+            value=player_lines or "No players found.",
+            inline=False,
+        )
+        embed.set_footer(text="Globo Sports • Only opt-in Group Up players are pinged")
+        await destination.send(
+            content=role.mention,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(
+                roles=[role],
+                users=False,
+                everyone=False,
+            ),
+        )
+        await self.bot.db.set_setting(
+            interaction.guild.id,
+            cooldown_key,
+            now.isoformat(),
+        )
+        await self.bot.db.audit(
+            interaction.guild.id,
+            interaction.user.id,
+            "group_up.active_pitch_ping",
+            f"pitch_id={pitch.id};players={len(players)};role_id={role.id}",
+        )
+        await interaction.followup.send(
+            f"📣 Summoned players to {pitch.mention} with **{len(players)}** player(s).",
+            ephemeral=True,
+        )
 
     async def change_role(
         self, interaction: discord.Interaction, *, enabled: bool

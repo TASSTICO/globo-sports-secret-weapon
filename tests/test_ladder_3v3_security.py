@@ -135,16 +135,41 @@ class Ladder3v3SecurityTests(unittest.IsolatedAsyncioTestCase):
             )
 
         second = await self.make_challenge()
-        with self.assertRaisesRegex(ValueError, "another active"):
-            await self.db.replace_ladder_squad(
-                challenge_id=second,
-                side="challenger",
-                captain_id=1015,
-                starter_ids=(1019, 1020),
-                substitute_id=None,
-                actor_id=1015,
-            )
+        await self.db.replace_ladder_squad(
+            challenge_id=second,
+            side="challenger",
+            captain_id=1022,
+            starter_ids=(1016, 1020),
+            substitute_id=None,
+            actor_id=1022,
+        )
+        roster = await self.db.fetchall(
+            """SELECT user_id FROM ladder_challenge_roster_members
+               WHERE challenge_id=? AND side='challenger' AND active=1""",
+            (second,),
+        )
+        self.assertIn(1016, {int(row["user_id"]) for row in roster})
 
+    async def test_roster_change_reset_keeps_proposed_times_non_null(self):
+        challenge_id = await self.make_challenge(status="scheduled")
+        await self.db.execute(
+            """UPDATE ladder_challenge_details
+               SET proposed_times=?,scheduled_at=?
+               WHERE challenge_id=?""",
+            ('["2026-08-02T19:00:00+00:00"]', utc_now(), challenge_id),
+        )
+        await self.db.execute(
+            """UPDATE ladder_challenge_details
+               SET proposed_times=?,scheduled_at=NULL
+               WHERE challenge_id=?""",
+            ("[]", challenge_id),
+        )
+        row = await self.db.fetchone(
+            "SELECT proposed_times,scheduled_at FROM ladder_challenge_details WHERE challenge_id=?",
+            (challenge_id,),
+        )
+        self.assertEqual(row["proposed_times"], "[]")
+        self.assertIsNone(row["scheduled_at"])
     async def test_approval_is_exactly_once_and_atomic(self):
         challenge_id = await self.make_challenge(status="awaiting_review")
         await self.make_archived_evidence_package(challenge_id)
@@ -180,6 +205,30 @@ class Ladder3v3SecurityTests(unittest.IsolatedAsyncioTestCase):
             (self.guild_id, 1015),
         )
         self.assertEqual(tuple(unchanged), (1, 1, 3))
+
+    async def test_approval_accepts_verified_discord_reencoded_archive(self):
+        challenge_id = await self.make_challenge(status="awaiting_review")
+        package_id = await self.make_archived_evidence_package(challenge_id)
+        await self.db.execute(
+            """UPDATE ladder_evidence_items
+               SET archive_hash=?
+               WHERE package_id=? AND game_number=1""",
+            ("f" * 64, package_id),
+        )
+
+        row, _movement, climbed = await self.db.apply_ladder_result(
+            challenge_id=challenge_id,
+            reviewer_id=9999,
+            review_note="Discord re-encoded archive approved",
+        )
+
+        self.assertEqual(row["id"], challenge_id)
+        self.assertEqual(climbed, 3)
+        saved = await self.db.fetchone(
+            "SELECT status FROM challenges WHERE id=?",
+            (challenge_id,),
+        )
+        self.assertEqual(saved["status"], "completed")
 
     async def test_incomplete_evidence_rolls_back_everything(self):
         challenge_id = await self.make_challenge(

@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
+from challenge_badges import BADGES_BY_CODE, RARITY_ORDER, RARITY_STYLE
 from database import utc_now
 from visuals import rank_badge
 
@@ -100,6 +101,27 @@ class CareerCog(commands.Cog):
         )
         challenge = await self.bot.db.fetchone(
             "SELECT * FROM challenge_player_stats WHERE guild_id=? AND user_id=?",
+            (interaction.guild_id, member.id),
+        )
+        badges = await self.bot.db.fetchall(
+            """SELECT a.badge_code,a.rarity,MIN(a.created_at) earned_at
+               FROM badge_award_events a
+               WHERE a.guild_id=? AND a.user_id=? AND a.event_type='APPLY'
+                 AND NOT EXISTS(
+                   SELECT 1 FROM badge_award_events r
+                   WHERE r.reverses_event_id=a.id AND r.event_type='REVERSE'
+                 )
+               GROUP BY a.badge_code,a.rarity""",
+            (interaction.guild_id, member.id),
+        )
+        recent_matches = await self.bot.db.fetchall(
+            """SELECT c.match_id,c.goals,c.assists,c.interceptions,c.saves,
+                      c.mvps,c.win,c.approved_at,m.round_number,t.name AS tournament_name
+               FROM career_match_stats c
+               LEFT JOIN matches m ON m.id=c.match_id
+               LEFT JOIN tournaments t ON t.id=m.tournament_id
+               WHERE c.guild_id=? AND c.user_id=?
+               ORDER BY c.approved_at DESC,c.match_id DESC LIMIT 5""",
             (interaction.guild_id, member.id),
         )
 
@@ -207,6 +229,61 @@ class CareerCog(commands.Cog):
             value=ladder_text,
             inline=False,
         )
+        featured_badges = sorted(
+            (
+                BADGES_BY_CODE[row["badge_code"]]
+                for row in badges
+                if row["badge_code"] in BADGES_BY_CODE
+            ),
+            key=lambda badge: (
+                RARITY_ORDER[badge.rarity],
+                badge.name.casefold(),
+            ),
+            reverse=True,
+        )
+        if featured_badges:
+            badge_lines = [
+                (
+                    f"{RARITY_STYLE[badge.rarity][0]} {badge.emoji} "
+                    f"**{badge.name}** · {badge.rarity.title()}"
+                )
+                for badge in featured_badges[:6]
+            ]
+            if len(featured_badges) > 6:
+                badge_lines.append(
+                    f"✨ **+{len(featured_badges) - 6} more** · Use `/badge showcase`"
+                )
+            badge_value = "\n".join(badge_lines)
+        else:
+            badge_value = (
+                "🔒 No hidden Challenge badges discovered yet.\n"
+                "Approved Ladder games can unlock them."
+            )
+        embed.add_field(
+            name=f"🏅 HIDDEN BADGE VAULT · {len(featured_badges)}",
+            value=badge_value,
+            inline=False,
+        )
+        if recent_matches:
+            history_lines = []
+            for row in recent_matches:
+                event_name = row["tournament_name"] or "Official Match"
+                round_text = (
+                    f"R{row['round_number']} · "
+                    if row["round_number"] is not None
+                    else ""
+                )
+                result = "W" if int(row["win"] or 0) else "L"
+                history_lines.append(
+                    f"**{result}** · {round_text}{event_name}\n"
+                    f"└ ⚽{row['goals']} 🎯{row['assists']} 🛡️{row['interceptions']} "
+                    f"🧤{row['saves']} ⭐{row['mvps']}"
+                )
+            embed.add_field(
+                name="🕰️ RECENT MATCH HISTORY",
+                value="\n\n".join(history_lines)[:1024],
+                inline=False,
+            )
         card_link = None
         if profile:
             card_link = profile["card_message_url"] or profile["player_card_url"]

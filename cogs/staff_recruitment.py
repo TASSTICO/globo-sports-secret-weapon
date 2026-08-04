@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -281,7 +282,7 @@ class ApplicationReviewView(discord.ui.View):
                     "forward with this application right now. You remain fully welcome "
                     "as a member and player."
                 )
-                await applicant.send(message)
+                await self.cog.bot.db.send_player_dm(applicant, message)
             except discord.HTTPException:
                 pass
 
@@ -434,7 +435,8 @@ class TrialManagementView(discord.ui.View):
             disable_all=True,
         )
         try:
-            await member.send(
+            await self.bot.db.send_player_dm(
+                member,
                 f"✅ Your Globo Sports trial is complete. You were promoted to "
                 f"**{staff_role.name}**. This volunteer role does not grant timeout, "
                 "mute, kick, ban, or administrator permissions."
@@ -531,6 +533,14 @@ class StaffRecruitmentCog(commands.Cog):
 
     @tasks.loop(minutes=10)
     async def expire_trials(self):
+        try:
+            await self._expire_trials_tick()
+        except Exception:
+            logging.exception(
+                "Volunteer trial expiry failed; it will retry next cycle."
+            )
+
+    async def _expire_trials_tick(self):
         rows = await self.bot.db.fetchall(
             """SELECT * FROM volunteer_applications
                WHERE status='trial' AND trial_expires_at IS NOT NULL

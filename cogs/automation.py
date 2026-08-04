@@ -378,7 +378,7 @@ class AutomationCog(commands.Cog):
                 )
             )
             try:
-                await member.send(embed=embed, view=view)
+                await self.bot.db.send_player_dm(member, embed=embed, view=view)
             except (discord.Forbidden, discord.HTTPException) as exc:
                 await self.bot.db.execute(
                     """UPDATE member_broadcast_deliveries
@@ -1502,7 +1502,21 @@ class AutomationCog(commands.Cog):
         return True, "Event automatically finalized."
 
     async def run_once(self) -> None:
-        await self.clean_live_center_passports()
+        maintenance_jobs = (
+            ("live-center passport cleanup", self.clean_live_center_passports),
+            ("replacement offer expiry", self.expire_replacement_offers),
+            ("Group Up cleanup", self.clean_group_up_only),
+            ("captain-role expiry", self.remove_expired_captain_assignments),
+            ("Tankohh announcement", self.announce_tankohh_stream),
+            ("staff recruitment delivery", self.deliver_staff_recruitment_dms),
+        )
+        for label, operation in maintenance_jobs:
+            try:
+                await operation()
+            except Exception:
+                # One independent maintenance failure must not prevent the
+                # remaining automations or permanently stop this Loop.
+                logging.exception("Automatic %s failed; it will retry.", label)
         commissioner = self.bot.get_cog("CommissionerCog")
         if commissioner and self.bot.user:
             for guild in self.bot.guilds:
@@ -1516,23 +1530,24 @@ class AutomationCog(commands.Cog):
                         "Automatic Results-board relocation failed for guild %s",
                         guild.id,
                     )
-        await self.expire_replacement_offers()
-        await self.clean_group_up_only()
-        await self.remove_expired_captain_assignments()
-        await self.announce_tankohh_stream()
-        await self.deliver_staff_recruitment_dms()
-        events = await self.bot.db.fetchall(
-            """SELECT * FROM tournaments
-               WHERE status IN ('live','review','scheduled','closed')
-                  OR (
-                    status='completed'
-                    AND NOT EXISTS (
-                      SELECT 1 FROM automation_state a
-                      WHERE a.tournament_id=tournaments.id
-                        AND a.action='publication_complete'
-                    )
-                  )"""
-        )
+        try:
+            events = await self.bot.db.fetchall(
+                """SELECT * FROM tournaments
+                   WHERE status IN ('live','review','scheduled','closed')
+                      OR (
+                        status='completed'
+                        AND NOT EXISTS (
+                          SELECT 1 FROM automation_state a
+                          WHERE a.tournament_id=tournaments.id
+                            AND a.action='publication_complete'
+                        )
+                      )"""
+            )
+        except Exception:
+            logging.exception(
+                "Automatic event query failed; it will retry next cycle."
+            )
+            return
         for event in events:
             try:
                 await self.request_missing_screenshots(event)
@@ -1543,7 +1558,13 @@ class AutomationCog(commands.Cog):
 
     @tasks.loop(seconds=30)
     async def lifecycle_monitor(self):
-        await self.run_once()
+        try:
+            await self.run_once()
+        except Exception:
+            # Last-resort containment for defects outside the isolated jobs.
+            logging.exception(
+                "Lifecycle monitor failed; it will retry on the next cycle."
+            )
 
     @lifecycle_monitor.before_loop
     async def before_lifecycle_monitor(self):

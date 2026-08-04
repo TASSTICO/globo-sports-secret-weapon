@@ -476,7 +476,7 @@ class StatsCog(commands.Cog):
                 for match_id, actual, expected in missing
             )
             await interaction.response.send_message(
-                f"âŒ Game-sheet evidence pending: {detail}.",
+                f"❌ Game-sheet evidence pending: {detail}.",
                 ephemeral=True,
             )
             return

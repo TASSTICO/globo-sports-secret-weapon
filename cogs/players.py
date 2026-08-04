@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
+from challenge_badges import BADGES_BY_CODE, RARITY_ORDER, RARITY_STYLE
 from database import utc_now
 from visuals import rank_badge
 
@@ -145,7 +146,8 @@ class PlayerCog(commands.Cog):
                         line += f": {links[category]}"
                     lines.append(line)
                 try:
-                    await after.send(
+                    await self.bot.db.send_player_dm(
+                        after,
                         "⚠️ **Your Globo Sports role selection included multiple "
                         "answers in one category.** I removed the ambiguous choices "
                         "instead of guessing.\n\n"
@@ -299,6 +301,17 @@ class PlayerCog(commands.Cog):
             "SELECT trophy_name FROM trophies WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 10",
             (interaction.guild_id, member.id),
         )
+        badges = await self.bot.db.fetchall(
+            """SELECT a.badge_code,a.rarity
+               FROM badge_award_events a
+               WHERE a.guild_id=? AND a.user_id=? AND a.event_type='APPLY'
+                 AND NOT EXISTS(
+                   SELECT 1 FROM badge_award_events r
+                   WHERE r.reverses_event_id=a.id AND r.event_type='REVERSE'
+                 )
+               GROUP BY a.badge_code,a.rarity""",
+            (interaction.guild_id, member.id),
+        )
         embed = discord.Embed(title=f"🪪 {profile['rematch_name'] if profile and profile['rematch_name'] else member.display_name}", color=discord.Color.blurple())
         embed.set_thumbnail(url=member.display_avatar.url)
         embed.add_field(name="Discord", value=member.mention, inline=False)
@@ -317,6 +330,31 @@ class PlayerCog(commands.Cog):
             f"Performance Points **{career['points']}**"
         ), inline=False)
         embed.add_field(name="🏅 Trophies", value="\n".join(f"• {row['trophy_name']}" for row in trophies) or "None yet", inline=False)
+        unlocked = sorted(
+            (
+                BADGES_BY_CODE[row["badge_code"]]
+                for row in badges
+                if row["badge_code"] in BADGES_BY_CODE
+            ),
+            key=lambda badge: RARITY_ORDER[badge.rarity],
+            reverse=True,
+        )
+        embed.add_field(
+            name=f"🔐 Challenge Badges · {len(unlocked)}",
+            value=(
+                " · ".join(
+                    f"{RARITY_STYLE[badge.rarity][0]} {badge.emoji} **{badge.name}**"
+                    for badge in unlocked[:4]
+                )
+                + (
+                    f"\n✨ +{len(unlocked) - 4} more · `/badge showcase`"
+                    if len(unlocked) > 4
+                    else ""
+                )
+            )
+            or "No hidden badges discovered.",
+            inline=False,
+        )
         if profile and profile["player_card_url"]:
             embed.add_field(name="Player Card", value=f"[Open Player Card]({profile['player_card_url']})", inline=False)
         # Player lookups are public for quick reference, but automatically

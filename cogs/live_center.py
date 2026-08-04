@@ -145,6 +145,9 @@ class LiveCenterCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._review_lock = asyncio.Lock()
+        self._live_refresh_last: dict[int, datetime] = {}
+        self._live_refresh_tasks: dict[int, asyncio.Task] = {}
+        self._live_refresh_min_seconds = 45
         if hasattr(bot, "wait_until_ready"):
             self.auto_publish_monitor.start()
             self.board_refresh_monitor.start()
@@ -462,7 +465,25 @@ class LiveCenterCog(commands.Cog):
             archived_count += 1
         return archived_count
 
-    async def _refresh(self, tournament_id: int) -> None:
+    async def _refresh(self, tournament_id: int, *, force: bool = False) -> None:
+        now = datetime.now()
+        last = self._live_refresh_last.get(tournament_id)
+        if (
+            not force
+            and last
+            and (now - last).total_seconds() < self._live_refresh_min_seconds
+        ):
+            task = self._live_refresh_tasks.get(tournament_id)
+            if not task or task.done():
+                delay = max(
+                    1,
+                    self._live_refresh_min_seconds
+                    - int((now - last).total_seconds()),
+                )
+                self._live_refresh_tasks[tournament_id] = self.bot.loop.create_task(
+                    self._refresh_after_delay(tournament_id, delay)
+                )
+            return
         row = await self.bot.db.fetchone("SELECT * FROM live_match_centers WHERE tournament_id=?", (tournament_id,))
         if not row or not row["channel_id"] or not row["message_id"]:
             return
@@ -471,8 +492,13 @@ class LiveCenterCog(commands.Cog):
             try:
                 message = await channel.fetch_message(row["message_id"])
                 await message.edit(embed=await self._embed(tournament_id))
+                self._live_refresh_last[tournament_id] = datetime.now()
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 return
+
+    async def _refresh_after_delay(self, tournament_id: int, delay: int) -> None:
+        await asyncio.sleep(delay)
+        await self._refresh(tournament_id, force=True)
 
     @live.command(name="post", description="Post or replace an event's live match center.")
     async def post(self, interaction: discord.Interaction, tournament_id: int,
@@ -525,7 +551,7 @@ class LiveCenterCog(commands.Cog):
                 "live_center.auto_publish",
                 f"event={AUTO_LIVE_EVENT_ID};message={message.id}",
             )
-        except (discord.Forbidden, discord.HTTPException):
+        except Exception:
             logging.exception("Live center auto-publish failed; will retry")
 
     @auto_publish_monitor.before_loop
@@ -534,12 +560,25 @@ class LiveCenterCog(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def board_refresh_monitor(self) -> None:
-        rows = await self.bot.db.fetchall(
-            """SELECT tournament_id FROM live_match_centers
-               WHERE channel_id IS NOT NULL AND message_id IS NOT NULL"""
-        )
+        try:
+            rows = await self.bot.db.fetchall(
+                """SELECT tournament_id FROM live_match_centers
+                   WHERE channel_id IS NOT NULL AND message_id IS NOT NULL"""
+            )
+        except Exception:
+            logging.exception(
+                "Live board refresh query failed; it will retry next cycle."
+            )
+            return
         for row in rows:
-            await self._refresh(row["tournament_id"])
+            try:
+                await self._refresh(row["tournament_id"])
+            except Exception:
+                logging.exception(
+                    "Live board refresh failed for tournament %s; "
+                    "other boards will continue.",
+                    row["tournament_id"],
+                )
 
     @board_refresh_monitor.before_loop
     async def before_board_refresh_monitor(self) -> None:

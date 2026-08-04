@@ -1996,6 +1996,379 @@ class PlayerCardOnboardingCog(commands.Cog):
             if not needle or needle in label.casefold()
         ][:25]
 
+    async def _identity_from_member_roles(
+        self,
+        member: discord.Member,
+    ) -> tuple[dict[str, str] | None, list[str], list[discord.Role]]:
+        """Return exactly one current Player Card identity value per category.
+
+        This is intentionally strict. Staff rebuilds should repair a single
+        player card without guessing when the member has missing or duplicated
+        onboarding roles.
+        """
+        from cogs.setup import normalize, split_role_name
+
+        player_cog = self.bot.get_cog("PlayerCog")
+        if player_cog:
+            roles_by_category = await player_cog.role_summary(member)
+        else:
+            roles_by_category = {
+                "position": [],
+                "ego": [],
+                "playstyle": [],
+                "primary_strength": [],
+            }
+            from cogs.setup import category_for
+
+            for role in member.roles:
+                if role.is_default() or role.managed:
+                    continue
+                category = category_for(role.name)
+                if category in roles_by_category:
+                    roles_by_category[category].append(role.name)
+
+        labels = {
+            "position": "Position",
+            "ego": "Ego Profile",
+            "playstyle": "Playstyle",
+            "primary_strength": "Primary Strength",
+        }
+        resolved: dict[str, str] = {}
+        selected_roles: list[discord.Role] = []
+        issues: list[str] = []
+
+        for category, label in labels.items():
+            raw_values = [
+                str(value) for value in roles_by_category.get(category, [])
+                if str(value).strip()
+            ]
+            display_values = [
+                tidy(split_role_name(value)[1] or value)
+                for value in raw_values
+            ]
+            if len(display_values) != 1:
+                if not display_values:
+                    issues.append(f"Missing {label}")
+                else:
+                    issues.append(
+                        f"Multiple {label} roles: " + ", ".join(display_values)
+                    )
+                continue
+
+            value = display_values[0]
+            match = next(
+                (
+                    (option_label, role)
+                    for option_label, role in self._role_options(member.guild, category)
+                    if normalize(option_label) == normalize(value)
+                    or normalize(role.name) == normalize(raw_values[0])
+                    or normalize(option_label) in normalize(raw_values[0])
+                    or normalize(value) in normalize(role.name)
+                ),
+                None,
+            )
+            if match is None:
+                issues.append(f"{label} role is not configured: {value}")
+                continue
+            resolved[category], role = match
+            selected_roles.append(role)
+
+        return (resolved if not issues else None, issues, selected_roles)
+
+
+    async def _identity_for_staff_rebuild(
+        self,
+        member: discord.Member,
+    ) -> tuple[dict[str, str] | None, list[str], list[discord.Role], str]:
+        """Prefer saved structured card details, then fall back to current roles."""
+        from cogs.setup import normalize
+
+        row = await self.bot.db.fetchone(
+            """SELECT position,playstyle,ego,primary_strength
+               FROM player_card_details
+               WHERE guild_id=? AND user_id=?""",
+            (member.guild.id, member.id),
+        )
+        if row:
+            resolved = {
+                "position": tidy(str(row["position"] or "")),
+                "playstyle": tidy(str(row["playstyle"] or "")),
+                "ego": tidy(str(row["ego"] or "")),
+                "primary_strength": tidy(str(row["primary_strength"] or "")),
+            }
+            missing = [
+                key.replace("_", " ").title()
+                for key, value in resolved.items()
+                if not value or value.casefold() == "legacy card"
+            ]
+            if not missing and class_from_ego(resolved["ego"]) is not None:
+                selected_roles: list[discord.Role] = []
+                for category, value in resolved.items():
+                    match = next(
+                        (
+                            role for label, role in self._role_options(
+                                member.guild,
+                                category,
+                            )
+                            if normalize(label) == normalize(value)
+                            or normalize(value) in normalize(role.name)
+                        ),
+                        None,
+                    )
+                    if match is not None:
+                        selected_roles.append(match)
+                return resolved, [], selected_roles, "saved card details"
+            if missing:
+                return None, [
+                    "Saved card details are incomplete: " + ", ".join(missing)
+                ], [], "saved card details"
+
+        resolved, issues, selected_roles = await self._identity_from_member_roles(
+            member,
+        )
+        return resolved, issues, selected_roles, "current roles"
+
+    async def _needs_card_rebuild(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        include_linked: bool,
+    ) -> tuple[bool, str]:
+        row = await self.bot.db.fetchone(
+            """SELECT card_message_url,player_card_url,card_design_version
+               FROM player_profiles
+               WHERE guild_id=? AND user_id=?""",
+            (guild_id, user_id),
+        )
+        if row is None:
+            return True, "missing linked profile"
+        if include_linked:
+            return True, "staff requested linked-card refresh"
+        if int(row["card_design_version"] or 1) >= 2:
+            # A modern card can stay even if an older migration left one of the
+            # Discord URL fields blank. Ladder eligibility is based on the
+            # structured profile/card details, and rebuilding these repeatedly
+            # creates gallery clutter.
+            return False, "already modern"
+        if not row["card_message_url"]:
+            return True, "legacy card missing gallery message link"
+        if not row["player_card_url"]:
+            return True, "legacy card missing image link"
+        return True, "legacy card design"
+
+
+    @form.command(
+        name="force-create-from-roles",
+        description="Staff: rebuild one player's card from their current roles.",
+    )
+    @app_commands.describe(
+        player="Discord member receiving the card",
+        rematch_name="Exact Rematch/in-game username",
+    )
+    async def force_create_from_roles(
+        self,
+        interaction: discord.Interaction,
+        player: discord.Member,
+        rematch_name: app_commands.Range[str, 1, 28],
+    ):
+        if not await require_staff(interaction):
+            return
+        if player.bot:
+            await interaction.response.send_message(
+                "❌ Player Cards cannot be created for bots.",
+                ephemeral=True,
+            )
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "❌ This command must be used inside the Globo Sports server.",
+                ephemeral=True,
+            )
+            return
+
+        resolved, issues, selected_roles = await self._identity_from_member_roles(
+            player,
+        )
+        if issues or resolved is None:
+            await interaction.response.send_message(
+                "❌ I cannot safely rebuild this Player Card from roles yet.\n"
+                + "\n".join(f"• {issue}" for issue in issues)
+                + "\n\nFix the roles first, or use `/playercard-form force-create` "
+                "to enter the four details manually.",
+                ephemeral=True,
+            )
+            return
+        if class_from_ego(resolved["ego"]) is None:
+            await interaction.response.send_message(
+                "❌ That Ego Profile cannot produce a Player Class. "
+                "Use Free/World or Self/Restrictive.",
+                ephemeral=True,
+            )
+            return
+
+        bot_member = interaction.guild.me
+        blocked = [
+            role.name for role in selected_roles
+            if (
+                bot_member is None
+                or not bot_member.guild_permissions.manage_roles
+                or role >= bot_member.top_role
+            )
+        ]
+        if blocked:
+            await interaction.response.send_message(
+                "❌ Move the Globo Sports Bot role above these roles first: "
+                + ", ".join(blocked),
+                ephemeral=True,
+            )
+            return
+
+        replacing = await self.has_completed_card(interaction.guild_id, player.id)
+        await self.save_card(
+            interaction,
+            None,
+            tidy(str(rematch_name)),
+            resolved["position"],
+            resolved["playstyle"],
+            resolved["ego"],
+            resolved["primary_strength"],
+            allow_update=replacing,
+            member=player,
+            bypass_cooldown=True,
+        )
+
+
+    @form.command(
+        name="rebuild-linked-cards",
+        description="Staff: slowly recreate and link missing/legacy player cards.",
+    )
+    @app_commands.describe(
+        limit="Maximum cards to rebuild in this run. Keep this small.",
+        delay_seconds="Seconds to wait between card posts.",
+        include_linked="Also replace cards that are already linked and modern.",
+    )
+    async def rebuild_linked_cards(
+        self,
+        interaction: discord.Interaction,
+        limit: app_commands.Range[int, 1, 15] = 5,
+        delay_seconds: app_commands.Range[int, 5, 60] = 12,
+        include_linked: bool = False,
+    ):
+        if not await require_staff(interaction):
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "❌ This command must be used inside the Globo Sports server.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        bot_member = interaction.guild.me
+        rebuilt: list[str] = []
+        skipped: list[str] = []
+        scanned = 0
+
+        members = sorted(
+            [member for member in interaction.guild.members if not member.bot],
+            key=lambda member: member.display_name.casefold(),
+        )
+
+        for member in members:
+            if len(rebuilt) >= int(limit):
+                break
+            scanned += 1
+            needs_rebuild, reason = await self._needs_card_rebuild(
+                interaction.guild_id,
+                member.id,
+                include_linked=include_linked,
+            )
+            if not needs_rebuild:
+                continue
+
+            identity, issues, selected_roles, source = (
+                await self._identity_for_staff_rebuild(member)
+            )
+            if issues or identity is None:
+                skipped.append(
+                    f"{member.display_name}: " + "; ".join(issues[:2])
+                )
+                continue
+
+            blocked = [
+                role.name for role in selected_roles
+                if (
+                    bot_member is None
+                    or not bot_member.guild_permissions.manage_roles
+                    or role >= bot_member.top_role
+                )
+            ]
+            if blocked:
+                skipped.append(
+                    f"{member.display_name}: bot role is below "
+                    + ", ".join(blocked[:3])
+                )
+                continue
+
+            replacing = await self.has_completed_card(
+                interaction.guild_id,
+                member.id,
+            )
+            try:
+                url = await self.save_card(
+                    interaction,
+                    None,
+                    tidy(member.display_name)[:28],
+                    identity["position"],
+                    identity["playstyle"],
+                    identity["ego"],
+                    identity["primary_strength"],
+                    allow_update=replacing,
+                    member=member,
+                    bypass_cooldown=True,
+                )
+            except Exception as exc:
+                skipped.append(f"{member.display_name}: {type(exc).__name__}")
+                continue
+
+            if url:
+                rebuilt.append(
+                    f"{member.display_name} — {reason} via {source}"
+                )
+                if len(rebuilt) < int(limit):
+                    await asyncio.sleep(int(delay_seconds))
+            else:
+                skipped.append(f"{member.display_name}: no card URL returned")
+
+        summary = [
+            "✅ **Slow Player Card Rebuild Finished**",
+            f"Scanned: **{scanned}** member(s)",
+            f"Rebuilt this run: **{len(rebuilt)} / {int(limit)}**",
+            f"Delay used: **{int(delay_seconds)} seconds**",
+        ]
+        if rebuilt:
+            summary.append("\n**Rebuilt**\n" + "\n".join(
+                f"• {item}" for item in rebuilt[:10]
+            ))
+        if skipped:
+            summary.append("\n**Skipped / needs staff fix**\n" + "\n".join(
+                f"• {item}" for item in skipped[:10]
+            ))
+        if len(rebuilt) >= int(limit):
+            summary.append(
+                "\nRun this command again to continue the next small batch."
+            )
+        else:
+            summary.append("\nNo more rebuildable missing/legacy cards were found.")
+
+        await interaction.followup.send(
+            "\n".join(summary)[:1900],
+            ephemeral=True,
+        )
+
+
     @form.command(
         name="force-create",
         description="Staff: create or replace a player's official card immediately.",

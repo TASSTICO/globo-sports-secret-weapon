@@ -6,14 +6,17 @@ import logging
 from zoneinfo import ZoneInfo
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 
+from checks import require_staff
 from database import utc_now
 from server_architecture import GLOBO_GUILD_ID, channel_id
 
 
 POLL_KEY = "august_2026_event"
 POLL_CHANNEL_ID = channel_id("announcements")
+CLUBHOUSE_CHANNEL_ID = channel_id("clubhouse")
 EASTERN = ZoneInfo("America/New_York")
 OPENS_AT = datetime(2026, 7, 30, 17, 0, tzinfo=EASTERN)
 CLOSES_AT = datetime(2026, 8, 2, 17, 0, tzinfo=EASTERN)
@@ -51,16 +54,33 @@ class EventPollView(discord.ui.View):
 
 
 class EventPollCog(commands.Cog):
+    event_poll = app_commands.Group(name="event-poll", description="Club event poll staff tools.")
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._vote_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task | None = None
+        self._vote_cooldowns: dict[int, datetime] = {}
+        self._last_public_refresh_at: datetime | None = None
+        self._minimum_public_refresh_seconds = 300
         self.bot.add_view(EventPollView(self))
         self.poll_monitor.start()
 
     def cog_unload(self) -> None:
         self.poll_monitor.cancel()
 
+    async def ensure_schema(self) -> None:
+        for column in ("clubhouse_channel_id", "clubhouse_message_id"):
+            try:
+                await self.bot.db.execute(
+                    f"ALTER TABLE club_event_polls ADD COLUMN {column} INTEGER"
+                )
+            except Exception as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+
     async def ensure_record(self) -> None:
+        await self.ensure_schema()
         await self.bot.db.execute(
             """INSERT INTO club_event_polls(
                    guild_id,poll_key,title,opens_at,closes_at,status,
@@ -172,38 +192,89 @@ class EventPollCog(commands.Cog):
         )
         return embed
 
-    async def publish_or_refresh(self, row) -> discord.Message | None:
+    async def _publish_one_copy(
+        self,
+        row,
+        *,
+        channel_id_value: int,
+        channel_column: str,
+        message_column: str,
+        publish_news: bool,
+    ) -> discord.Message | None:
         guild = self.bot.get_guild(GLOBO_GUILD_ID)
         if guild is None:
             return None
-        channel = guild.get_channel(POLL_CHANNEL_ID)
+        channel = guild.get_channel(channel_id_value)
         if not isinstance(channel, discord.TextChannel):
-            logging.error("Event poll channel %s is unavailable.", POLL_CHANNEL_ID)
+            logging.error("Event poll channel %s is unavailable.", channel_id_value)
             return None
+
         message = None
-        if row["message_id"]:
+        message_id = row[message_column] if message_column in row.keys() else None
+        if message_id:
             try:
-                message = await channel.fetch_message(row["message_id"])
+                message = await channel.fetch_message(message_id)
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 message = None
+
         closed = row["status"] == "closed"
         embed = await self.poll_embed(row)
         view = EventPollView(self, closed=closed)
         if message:
+            now = datetime.now(timezone.utc)
+            if (
+                row["status"] == "open"
+                and self._last_public_refresh_at
+                and (now - self._last_public_refresh_at).total_seconds()
+                < self._minimum_public_refresh_seconds
+            ):
+                return message
             await message.edit(embed=embed, view=view)
+            self._last_public_refresh_at = now
         else:
             message = await channel.send(embed=embed, view=view)
-            try:
-                await message.publish()
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-            await self.bot.db.execute(
-                """UPDATE club_event_polls
-                   SET channel_id=?,message_id=?,updated_at=?
-                   WHERE id=?""",
-                (channel.id, message.id, utc_now(), row["id"]),
-            )
+            self._last_public_refresh_at = datetime.now(timezone.utc)
+            if publish_news:
+                try:
+                    await message.publish()
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+            if channel_column == "channel_id" and message_column == "message_id":
+                await self.bot.db.execute(
+                    """UPDATE club_event_polls
+                       SET channel_id=?,message_id=?,updated_at=?
+                       WHERE id=?""",
+                    (channel.id, message.id, utc_now(), row["id"]),
+                )
+            elif channel_column == "clubhouse_channel_id" and message_column == "clubhouse_message_id":
+                await self.bot.db.execute(
+                    """UPDATE club_event_polls
+                       SET clubhouse_channel_id=?,clubhouse_message_id=?,updated_at=?
+                       WHERE id=?""",
+                    (channel.id, message.id, utc_now(), row["id"]),
+                )
+            else:
+                raise RuntimeError("Unsupported event poll message column route.")
         return message
+
+    async def publish_or_refresh(self, row) -> discord.Message | None:
+        await self.ensure_schema()
+        primary = await self._publish_one_copy(
+            row,
+            channel_id_value=POLL_CHANNEL_ID,
+            channel_column="channel_id",
+            message_column="message_id",
+            publish_news=True,
+        )
+        refreshed = await self.poll_row()
+        await self._publish_one_copy(
+            refreshed or row,
+            channel_id_value=CLUBHOUSE_CHANNEL_ID,
+            channel_column="clubhouse_channel_id",
+            message_column="clubhouse_message_id",
+            publish_news=False,
+        )
+        return primary
 
     async def record_vote(
         self,
@@ -216,6 +287,19 @@ class EventPollCog(commands.Cog):
                 "That poll option is invalid.", ephemeral=True
             )
             return
+
+        user_id = int(interaction.user.id)
+        now = datetime.now(timezone.utc)
+        last_click = self._vote_cooldowns.get(user_id)
+        if last_click and (now - last_click).total_seconds() < 5:
+            await interaction.followup.send(
+                "⏳ Slow down for a few seconds. Your poll vote is protected from spam.",
+                ephemeral=True,
+            )
+            return
+        self._vote_cooldowns[user_id] = now
+
+        changed = False
         async with self._vote_lock:
             row = await self.poll_row()
             now = datetime.now(timezone.utc)
@@ -232,8 +316,16 @@ class EventPollCog(commands.Cog):
             previous = await self.bot.db.fetchone(
                 """SELECT option_key FROM club_event_poll_votes
                    WHERE poll_id=? AND user_id=?""",
-                (row["id"], interaction.user.id),
+                (row["id"], user_id),
             )
+            if previous and previous["option_key"] == option_key:
+                await interaction.followup.send(
+                    f"✅ Your vote was already counted for **{OPTIONS[option_key][1]}**. "
+                    "No extra vote was added.",
+                    ephemeral=True,
+                )
+                return
+
             await self.bot.db.execute(
                 """INSERT INTO club_event_poll_votes(
                        poll_id,user_id,option_key,voted_at
@@ -241,29 +333,123 @@ class EventPollCog(commands.Cog):
                    ON CONFLICT(poll_id,user_id) DO UPDATE SET
                        option_key=excluded.option_key,
                        voted_at=excluded.voted_at""",
-                (row["id"], interaction.user.id, option_key, utc_now()),
+                (row["id"], user_id, option_key, utc_now()),
             )
+            changed = True
             await self.bot.db.audit(
                 interaction.guild_id,
-                interaction.user.id,
+                user_id,
                 "event_poll.vote",
                 (
                     f"poll={POLL_KEY};option={option_key};"
                     f"previous={previous['option_key'] if previous else 'none'}"
                 ),
             )
-            row = await self.poll_row()
-            try:
-                await self.publish_or_refresh(row)
-            except (discord.Forbidden, discord.HTTPException):
-                logging.exception("Could not refresh the August event poll.")
+
         await interaction.followup.send(
-            f"✅ Your vote is now **{OPTIONS[option_key][1]}**.",
+            f"✅ Your vote is now **{OPTIONS[option_key][1]}**. "
+            "You still only have one active vote.",
             ephemeral=True,
         )
+        if changed:
+            self.queue_poll_refresh()
+
+    def queue_poll_refresh(self) -> None:
+        """Coalesce vote-count edits so Discord does not rate-limit the poll."""
+        if self._refresh_task and not self._refresh_task.done():
+            return
+        self._refresh_task = self.bot.loop.create_task(self._refresh_poll_after_cooldown())
+
+    async def _refresh_poll_after_cooldown(self) -> None:
+        await asyncio.sleep(self._minimum_public_refresh_seconds)
+        try:
+            row = await self.poll_row()
+            if row and row["status"] != "cancelled":
+                await self.publish_or_refresh(row)
+        except (discord.Forbidden, discord.HTTPException):
+            logging.exception("Could not refresh the August event poll.")
+        except Exception:
+            logging.exception("Unexpected event poll refresh failure.")
+
+
+    @staticmethod
+    def _chunk_lines(lines: list[str], *, limit: int = 1000) -> list[str]:
+        chunks: list[str] = []
+        current = ""
+        for line in lines:
+            candidate = f"{current}\n{line}".strip()
+            if len(candidate) > limit and current:
+                chunks.append(current)
+                current = line
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        return chunks or ["No votes yet."]
+
+    @event_poll.command(name="voters", description="Staff only: see who voted in the current event poll.")
+    async def voters(self, interaction: discord.Interaction) -> None:
+        if not await require_staff(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.ensure_record()
+        row = await self.poll_row()
+        if not row:
+            await interaction.followup.send("No event poll record exists yet.", ephemeral=True)
+            return
+        votes = await self.bot.db.fetchall(
+            """SELECT user_id,option_key,voted_at
+               FROM club_event_poll_votes
+               WHERE poll_id=?
+               ORDER BY option_key,voted_at,user_id""",
+            (row["id"],),
+        )
+        grouped: dict[str, list[str]] = {key: [] for key in OPTIONS}
+        for vote in votes:
+            option_key = vote["option_key"]
+            if option_key not in grouped:
+                continue
+            user_id = int(vote["user_id"])
+            member = interaction.guild.get_member(user_id) if interaction.guild else None
+            label = member.mention if member else f"<@{user_id}>"
+            voted_at = vote["voted_at"] or ""
+            grouped[option_key].append(f"• {label} — `{voted_at[:19]}`")
+
+        total = sum(len(items) for items in grouped.values())
+        embed = discord.Embed(
+            title="🗳️ Event Poll Voter Report",
+            description=(
+                f"Poll: **{row['title']}**\n"
+                f"Status: **{row['status']}**\n"
+                f"Total active votes: **{total}**\n\n"
+                "Only staff can see this report."
+            ),
+            color=discord.Color.from_rgb(130, 70, 255),
+            timestamp=datetime.now(timezone.utc),
+        )
+        for option_key, voters in grouped.items():
+            emoji, label = OPTIONS[option_key]
+            chunks = self._chunk_lines(voters)
+            for index, chunk in enumerate(chunks, 1):
+                suffix = f" ({index}/{len(chunks)})" if len(chunks) > 1 else ""
+                embed.add_field(
+                    name=f"{emoji} {label} — {len(voters)} vote(s){suffix}",
+                    value=chunk,
+                    inline=False,
+                )
+        embed.set_footer(text="Globo Sports • One active vote per member")
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @tasks.loop(seconds=30)
     async def poll_monitor(self) -> None:
+        try:
+            await self._poll_monitor_tick()
+        except Exception:
+            logging.exception(
+                "Event poll monitor failed; it will retry on the next cycle."
+            )
+
+    async def _poll_monitor_tick(self) -> None:
         await self.ensure_record()
         row = await self.poll_row()
         if not row or row["status"] == "cancelled":
@@ -282,7 +468,11 @@ class EventPollCog(commands.Cog):
                 (desired_status, utc_now(), row["id"]),
             )
             row = await self.poll_row()
-        if row["message_id"] is None or status_changed:
+        clubhouse_missing = (
+            "clubhouse_message_id" not in row.keys()
+            or row["clubhouse_message_id"] is None
+        )
+        if row["message_id"] is None or clubhouse_missing or status_changed:
             await self.publish_or_refresh(row)
 
     @poll_monitor.before_loop

@@ -1055,7 +1055,7 @@ class CheckinCog(commands.Cog):
                 text="Globo Sports • This private reminder was sent to competitors"
             )
             try:
-                await member.send(embed=embed)
+                await self.bot.db.send_player_dm(member, embed=embed)
                 delivered += 1
             except (discord.Forbidden, discord.HTTPException):
                 failed += 1

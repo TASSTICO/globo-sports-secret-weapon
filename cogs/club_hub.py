@@ -18,6 +18,14 @@ LIVE_CENTER = "live_match_center"
 MATCH_RESULTS = "submit_results"
 OFFICIAL_TOP25 = "rankings"
 CHALLENGE_CENTER = "challenge_center"
+COMPETITION_RULES = "competition_rules"
+ANNOUNCEMENTS = "announcements"
+GROUP_UP = "group_up"
+CLUBHOUSE = "clubhouse"
+PLAYSTYLE_GUIDE = "playstyle_guide"
+STRENGTH_GUIDE = "strength_guide"
+TOURNAMENT_PERFORMANCE = "tournament_performance"
+RANKINGS_LIBRARY = "rankings_library"
 
 
 class ClubHubView(discord.ui.View):
@@ -211,6 +219,70 @@ class ClubHubView(discord.ui.View):
         )
 
     @discord.ui.button(
+        label="Start Here",
+        emoji="🌎",
+        style=discord.ButtonStyle.success,
+        custom_id="globo:club-hub:start",
+        row=1,
+    )
+    async def start_here(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        embed = discord.Embed(
+            title="🌎 START HERE — GLOBO SPORTS",
+            description=(
+                "New or returning player? This is the fastest route to becoming "
+                "competition-ready. Read the rules, choose your player identity, "
+                "then create or view your Player Card."
+            ),
+            color=discord.Color.green(),
+        )
+        embed.add_field(
+            name="✅ Player-ready checklist",
+            value=(
+                "1. Read the official rules\n"
+                "2. Pick exactly one Position and Ego Profile\n"
+                "3. Pick exactly one Playstyle\n"
+                "4. Pick exactly one Primary Strength\n"
+                "5. Create your Player Card"
+            ),
+            inline=False,
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            view=StartHereActionView(),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Community",
+        emoji="⚽",
+        style=discord.ButtonStyle.secondary,
+        custom_id="globo:club-hub:community",
+        row=1,
+    )
+    async def community(
+        self,
+        interaction: discord.Interaction,
+        _: discord.ui.Button,
+    ) -> None:
+        embed = discord.Embed(
+            title="⚽ COMMUNITY ROUTES",
+            description=(
+                "Jump into the social side of Globo Sports: find players, talk in "
+                "the clubhouse, follow announcements, or check the event calendar."
+            ),
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            view=CommunityActionView(),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
         label="What Do I Do Next?",
         emoji="❓",
         style=discord.ButtonStyle.secondary,
@@ -277,6 +349,66 @@ class ClubHubView(discord.ui.View):
         )
 
 
+class StartHereActionView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=120)
+        self.add_item(discord.ui.Button(
+            label="Official Rules",
+            emoji="📘",
+            url=channel_url(COMPETITION_RULES),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Player Card Studio",
+            emoji="✨",
+            url=channel_url(PLAYER_CARD_STUDIO),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Playstyle Guide",
+            emoji="⚽",
+            url=channel_url(PLAYSTYLE_GUIDE),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Primary Strength",
+            emoji="💪",
+            url=channel_url(STRENGTH_GUIDE),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Announcements",
+            emoji="📢",
+            url=channel_url(ANNOUNCEMENTS),
+        ))
+
+
+class CommunityActionView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=120)
+        self.add_item(discord.ui.Button(
+            label="Group Up",
+            emoji="📣",
+            url=channel_url(GROUP_UP),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Clubhouse",
+            emoji="💬",
+            url=channel_url(CLUBHOUSE),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Event Calendar",
+            emoji="📅",
+            url=channel_url(EVENT_CALENDAR),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Announcements",
+            emoji="📢",
+            url=channel_url(ANNOUNCEMENTS),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Official Rules",
+            emoji="📘",
+            url=channel_url(COMPETITION_RULES),
+        ))
+
+
 class PlayerActionView(discord.ui.View):
     def __init__(self, cog: "ClubHubCog") -> None:
         super().__init__(timeout=120)
@@ -290,6 +422,16 @@ class PlayerActionView(discord.ui.View):
             label="Player Card Gallery",
             emoji="🪪",
             url=channel_url(PLAYER_CARD_GALLERY),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Playstyle Guide",
+            emoji="⚽",
+            url=channel_url(PLAYSTYLE_GUIDE),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Primary Strength",
+            emoji="💪",
+            url=channel_url(STRENGTH_GUIDE),
         ))
 
     @discord.ui.button(label="My Career", emoji="📊", style=discord.ButtonStyle.primary)
@@ -364,12 +506,21 @@ class EventActionView(discord.ui.View):
             emoji="📡",
             url=channel_url(LIVE_CENTER),
         ))
-        if can_submit:
-            self.add_item(discord.ui.Button(
-                label="Submit Results",
-                emoji="📸",
-                url=channel_url(MATCH_RESULTS),
-            ))
+        self.add_item(discord.ui.Button(
+            label="Submit Results",
+            emoji="📸",
+            url=channel_url(MATCH_RESULTS),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Performance Library",
+            emoji="📊",
+            url=channel_url(TOURNAMENT_PERFORMANCE),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Rankings Archive",
+            emoji="🏆",
+            url=channel_url(RANKINGS_LIBRARY),
+        ))
 
     async def latest_event(self, guild_id: int):
         return await self.cog.bot.db.fetchone(
@@ -481,6 +632,16 @@ class Top25ActionView(discord.ui.View):
             emoji="⚔️",
             url=channel_url(CHALLENGE_CENTER),
         ))
+        self.add_item(discord.ui.Button(
+            label="Official Rules",
+            emoji="📘",
+            url=channel_url(COMPETITION_RULES),
+        ))
+        self.add_item(discord.ui.Button(
+            label="Rankings Archive",
+            emoji="🏆",
+            url=channel_url(RANKINGS_LIBRARY),
+        ))
 
     @discord.ui.button(label="My Ladder Stats", emoji="📊", style=discord.ButtonStyle.primary)
     async def player_stats(
@@ -538,6 +699,11 @@ class MatchLinksView(discord.ui.View):
         ))
 
 
+        self.add_item(discord.ui.Button(
+            label="Performance Library",
+            emoji="📊",
+            url=channel_url(TOURNAMENT_PERFORMANCE),
+        ))
 class ClubHubCog(commands.Cog):
     guide = app_commands.Group(
         name="guide",
@@ -553,16 +719,14 @@ class ClubHubCog(commands.Cog):
         embed = discord.Embed(
             title="🌎 GLOBO SPORTS — CLUB HUB",
             description=(
-                "Everything you need to build your identity, compete, and follow "
-                "Globo Sports.\n\n"
-                "🪪 **BUILD YOUR PLAYER IDENTITY**\n"
-                "Create your Player Card, view your career, rank and trophies.\n\n"
-                "🏟️ **COMPETE IN EVENTS**\n"
-                "Follow registration, check-in, teams, schedules and live matches.\n\n"
-                "🏆 **CLIMB THE TOP 25**\n"
-                "View official rankings and manage Ladder Challenges.\n\n"
-                "📚 **FOLLOW OFFICIAL MATCHES**\n"
-                "Open live coverage or submit tournament screenshot evidence.\n\n"
+                "Your one-screen front desk for Globo Sports. Pick where you are "
+                "trying to go and the bot will privately route you there.\n\n"
+                "🌎 **START HERE** — rules, player identity, Playstyle, Strength, Player Card\n"
+                "🪪 **MY PLAYER** — card, career, trophies, rank, personal record\n"
+                "🏟️ **EVENTS** — calendar, check-in, teams, schedule, live match center\n"
+                "🏆 **TOP 25** — rankings, ladder challenges, rules, archives\n"
+                "📚 **MATCH CENTER** — live board, screenshot drop-off, performance library\n"
+                "⚽ **COMMUNITY** — Group Up, Clubhouse, announcements\n\n"
                 "Select a section below. Your navigation response is private."
             ),
             color=discord.Color.from_rgb(80, 45, 145),

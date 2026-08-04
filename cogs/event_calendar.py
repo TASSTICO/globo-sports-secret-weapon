@@ -543,7 +543,7 @@ class EventCalendarCog(commands.Cog):
             return
         try:
             await self.publish_or_refresh(guild, channel)
-        except (discord.Forbidden, discord.HTTPException):
+        except Exception:
             logging.exception("Could not refresh the Event Calendar.")
 
     @calendar_monitor.before_loop

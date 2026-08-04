@@ -85,6 +85,7 @@ class MatchCog(commands.Cog):
         ) or "No matches."
         await interaction.response.send_message(text[:4000])
 
+    @match.command(name="report", description="Report a Best-of series result.")
     async def report(
         self,
         interaction: discord.Interaction,
@@ -116,6 +117,7 @@ class MatchCog(commands.Cog):
         await self.bot.db.audit(interaction.guild_id, interaction.user.id, "match.report", str(match_id))
         await interaction.response.send_message("✅ Result reported and waiting for approval.", ephemeral=True)
 
+    @match.command(name="approve", description="Staff: approve a reported match result.")
     @serialized("_result_lock")
     async def approve(self, interaction: discord.Interaction, match_id: int):
         if not await require_staff(interaction):
