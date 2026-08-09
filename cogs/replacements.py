@@ -449,68 +449,57 @@ class ReplacementCog(commands.Cog):
         # Once priority windows have ended, the public button is intentionally
         # fair game for any verified, positioned, non-rostered player. Expired
         # priority substitutes remain eligible instead of being locked out.
-        db = self.bot.db.connection
-        assert db
         claimed = None
         error = None
-        async with self.bot.db._write_lock:
-            await db.execute("BEGIN IMMEDIATE")
-            try:
-                opening = await (await db.execute(
-                    "SELECT * FROM roster_openings WHERE id=? AND guild_id=?",
-                    (opening_id, interaction.guild_id),
-                )).fetchone()
-                if not opening or opening["status"] != "open":
-                    error = "That spot has already been claimed or closed."
-                elif await (await db.execute(
-                    "SELECT id FROM roster_members WHERE tournament_id=? AND user_id=?",
-                    (opening["tournament_id"], interaction.user.id),
-                )).fetchone():
-                    error = "You are already rostered in this tournament."
+        async with self.bot.db.transaction() as db:
+            opening = await (await db.execute(
+                "SELECT * FROM roster_openings WHERE id=? AND guild_id=?",
+                (opening_id, interaction.guild_id),
+            )).fetchone()
+            if not opening or opening["status"] != "open":
+                error = "That spot has already been claimed or closed."
+            elif await (await db.execute(
+                "SELECT id FROM roster_members WHERE tournament_id=? AND user_id=?",
+                (opening["tournament_id"], interaction.user.id),
+            )).fetchone():
+                error = "You are already rostered in this tournament."
+            else:
+                cursor = await db.execute(
+                    """UPDATE roster_openings SET status='claimed',claimed_by=?,claimed_display_name=?,claimed_at=?
+                       WHERE id=? AND status='open'""",
+                    (interaction.user.id, interaction.user.display_name, utc_now(), opening_id),
+                )
+                if cursor.rowcount != 1:
+                    error = "Someone else claimed this spot first."
                 else:
-                    cursor = await db.execute(
-                        """UPDATE roster_openings SET status='claimed',claimed_by=?,claimed_display_name=?,claimed_at=?
-                           WHERE id=? AND status='open'""",
-                        (interaction.user.id, interaction.user.display_name, utc_now(), opening_id),
+                    await db.execute(
+                        """UPDATE roster_members SET user_id=?,display_name=?,position=?,is_sub=0
+                           WHERE id=? AND tournament_id=? AND team_id=?""",
+                        (interaction.user.id, interaction.user.display_name, registered_position,
+                         opening["roster_member_id"],
+                         opening["tournament_id"], opening["team_id"]),
                     )
-                    if cursor.rowcount != 1:
-                        error = "Someone else claimed this spot first."
-                    else:
+                    if opening["absent_user_id"]:
                         await db.execute(
-                            """UPDATE roster_members SET user_id=?,display_name=?,position=?,is_sub=0
-                               WHERE id=? AND tournament_id=? AND team_id=?""",
-                            (interaction.user.id, interaction.user.display_name, registered_position,
-                             opening["roster_member_id"],
-                             opening["tournament_id"], opening["team_id"]),
+                            "DELETE FROM checkins WHERE tournament_id=? AND user_id=?",
+                            (opening["tournament_id"], opening["absent_user_id"]),
                         )
-                        if opening["absent_user_id"]:
-                            await db.execute(
-                                "DELETE FROM checkins WHERE tournament_id=? AND user_id=?",
-                                (opening["tournament_id"], opening["absent_user_id"]),
-                            )
-                        await db.execute(
-                            """INSERT INTO registrations(tournament_id,user_id,display_name,status,registered_at,updated_at)
-                               VALUES(?,?,?,'registered',?,?) ON CONFLICT(tournament_id,user_id) DO UPDATE SET
-                               display_name=excluded.display_name,status='registered',updated_at=excluded.updated_at""",
-                            (opening["tournament_id"], interaction.user.id, interaction.user.display_name,
-                             utc_now(), utc_now()),
-                        )
-                        await db.execute(
-                            """INSERT INTO replacement_queue(guild_id,tournament_id,user_id,display_name,
-                               preferred_positions,note,status,joined_at,updated_at) VALUES(?,?,?,?,?,'Public claim','placed',?,?)
-                               ON CONFLICT(tournament_id,user_id) DO UPDATE SET display_name=excluded.display_name,
-                               status='placed',updated_at=excluded.updated_at""",
-                            (interaction.guild_id, opening["tournament_id"], interaction.user.id,
-                             interaction.user.display_name, registered_position, utc_now(), utc_now()),
-                        )
-                        claimed = opening
-                if error:
-                    await db.rollback()
-                else:
-                    await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
+                    await db.execute(
+                        """INSERT INTO registrations(tournament_id,user_id,display_name,status,registered_at,updated_at)
+                           VALUES(?,?,?,'registered',?,?) ON CONFLICT(tournament_id,user_id) DO UPDATE SET
+                           display_name=excluded.display_name,status='registered',updated_at=excluded.updated_at""",
+                        (opening["tournament_id"], interaction.user.id, interaction.user.display_name,
+                         utc_now(), utc_now()),
+                    )
+                    await db.execute(
+                        """INSERT INTO replacement_queue(guild_id,tournament_id,user_id,display_name,
+                           preferred_positions,note,status,joined_at,updated_at) VALUES(?,?,?,?,?,'Public claim','placed',?,?)
+                           ON CONFLICT(tournament_id,user_id) DO UPDATE SET display_name=excluded.display_name,
+                           status='placed',updated_at=excluded.updated_at""",
+                        (interaction.guild_id, opening["tournament_id"], interaction.user.id,
+                         interaction.user.display_name, registered_position, utc_now(), utc_now()),
+                    )
+                    claimed = opening
         if error:
             await interaction.followup.send(error, ephemeral=True)
             return
@@ -857,39 +846,43 @@ class ReplacementCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        db = self.bot.db.connection
-        await db.execute("BEGIN IMMEDIATE")
+        offer_error = None
         opening = None
-        try:
+        async with self.bot.db.transaction() as db:
             if row["opening_id"]:
                 opening = await (await db.execute(
                     "SELECT * FROM roster_openings WHERE id=? AND status='reserved'",
                     (row["opening_id"],),
                 )).fetchone()
                 if not opening:
-                    await db.rollback()
-                    await interaction.followup.send(
-                        "That roster spot is no longer available.", ephemeral=True
-                    )
-                    return
-                await db.execute(
-                    """UPDATE roster_members SET user_id=?,display_name=?,position=?,is_sub=0
-                       WHERE id=?""",
-                    (
-                        row["user_id"], row["display_name"], registered_position,
-                        opening["roster_member_id"],
-                    ),
-                )
-                await db.execute(
-                    """UPDATE roster_openings SET status='claimed',claimed_by=?,
-                        claimed_display_name=?,claimed_at=? WHERE id=?""",
-                    (row["user_id"], row["display_name"], utc_now(), opening["id"]),
-                )
-                if opening["absent_user_id"]:
                     await db.execute(
-                        "DELETE FROM checkins WHERE tournament_id=? AND user_id=?",
-                        (row["tournament_id"], opening["absent_user_id"]),
+                        "UPDATE replacement_offers SET status='expired',responded_at=? WHERE id=?",
+                        (utc_now(), offer_id),
                     )
+                    await db.execute(
+                        "UPDATE replacement_queue SET status='waiting',updated_at=? WHERE id=?",
+                        (utc_now(), row["queue_id"]),
+                    )
+                    offer_error = "That roster spot is no longer available."
+                else:
+                    await db.execute(
+                        """UPDATE roster_members SET user_id=?,display_name=?,position=?,is_sub=0
+                           WHERE id=?""",
+                        (
+                            row["user_id"], row["display_name"], registered_position,
+                            opening["roster_member_id"],
+                        ),
+                    )
+                    await db.execute(
+                        """UPDATE roster_openings SET status='claimed',claimed_by=?,
+                            claimed_display_name=?,claimed_at=? WHERE id=?""",
+                        (row["user_id"], row["display_name"], utc_now(), opening["id"]),
+                    )
+                    if opening["absent_user_id"]:
+                        await db.execute(
+                            "DELETE FROM checkins WHERE tournament_id=? AND user_id=?",
+                            (row["tournament_id"], opening["absent_user_id"]),
+                        )
             else:
                 await db.execute(
                     """INSERT INTO roster_members(tournament_id,team_id,user_id,display_name,position,is_sub)
@@ -899,29 +892,29 @@ class ReplacementCog(commands.Cog):
                         row["display_name"], registered_position,
                     ),
                 )
-            await db.execute("UPDATE replacement_offers SET status='accepted',responded_at=? WHERE id=?",
-                             (utc_now(), offer_id))
-            await db.execute("UPDATE replacement_queue SET status='placed',updated_at=? WHERE id=?",
-                             (utc_now(), row["queue_id"]))
-            await db.execute(
+            if not offer_error:
+                await db.execute("UPDATE replacement_offers SET status='accepted',responded_at=? WHERE id=?",
+                                 (utc_now(), offer_id))
+                await db.execute("UPDATE replacement_queue SET status='placed',updated_at=? WHERE id=?",
+                                 (utc_now(), row["queue_id"]))
+                await db.execute(
                 """INSERT INTO registrations(
                        tournament_id,user_id,display_name,status,registered_at,updated_at
                    ) VALUES(?,?,?,'registered',?,?)
                    ON CONFLICT(tournament_id,user_id) DO UPDATE SET
                        display_name=excluded.display_name,
                        status='registered',updated_at=excluded.updated_at""",
-                (
-                    row["tournament_id"],
-                    row["user_id"],
-                    row["display_name"],
-                    utc_now(),
-                    utc_now(),
-                ),
-            )
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
+                    (
+                        row["tournament_id"],
+                        row["user_id"],
+                        row["display_name"],
+                        utc_now(),
+                        utc_now(),
+                    ),
+                )
+        if offer_error:
+            await interaction.followup.send(offer_error, ephemeral=True)
+            return
         await self.bot.db.audit(interaction.guild_id, interaction.user.id, "replacement.accept", str(offer_id))
         if opening:
             await self._refresh_after_swap(

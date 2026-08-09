@@ -34,7 +34,7 @@ EVENT_PRESETS: dict[str, EventPreset] = {
     ),
     "5v5_draft": EventPreset(
         "5v5_draft", "5v5 Draft League", "5v5", "draft",
-        20, 30, 48, 4, 6, 8, 5, 1, 2, 3, 3, 5,
+        20, 40, 80, 8, 8, 8, 5, 0, 4, 3, 5, 5,
     ),
     "5v5_rush": EventPreset(
         "5v5_rush", "5v5 Rematch Rush Cup", "5v5", "hybrid",
@@ -49,6 +49,10 @@ def preset_for(key: str) -> EventPreset:
         "1v1_tournament": "1v1",
         "3v3": "3v3_byot",
         "draft": "5v5_draft",
+        "snake": "5v5_draft",
+        "snake_draft": "5v5_draft",
+        "5v5_snake": "5v5_draft",
+        "5v5_snake_4_team": "5v5_draft",
         "rush": "5v5_rush",
         "rematch_rush": "5v5_rush",
     }

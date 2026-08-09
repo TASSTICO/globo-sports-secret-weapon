@@ -263,9 +263,61 @@ class LiveCenterCog(commands.Cog):
         )
         return embed
 
+    async def _has_live_matches(self, tournament_id: int) -> bool:
+        row = await self.bot.db.fetchone(
+            """SELECT 1 FROM matches
+               WHERE tournament_id=? AND status='live' LIMIT 1""",
+            (tournament_id,),
+        )
+        return bool(row)
+
+    async def _clear_public_live_board(self, tournament_id: int) -> bool:
+        row = await self.bot.db.fetchone(
+            "SELECT * FROM live_match_centers WHERE tournament_id=?",
+            (tournament_id,),
+        )
+        if not row or not row["channel_id"] or not row["message_id"]:
+            return False
+        if int(row["channel_id"]) != AUTO_LIVE_CHANNEL_ID:
+            return False
+        channel = self.bot.get_channel(int(row["channel_id"]))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(row["channel_id"]))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                channel = None
+        if isinstance(channel, discord.TextChannel):
+            try:
+                message = await channel.fetch_message(int(row["message_id"]))
+                try:
+                    await message.unpin(reason="No live Globo Sports matches remain.")
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+                if self.bot.user and message.author.id == self.bot.user.id:
+                    await message.delete()
+            except discord.NotFound:
+                pass
+            except (discord.Forbidden, discord.HTTPException):
+                return False
+        await self.bot.db.execute(
+            """UPDATE live_match_centers
+               SET channel_id=NULL,message_id=NULL,updated_at=?
+               WHERE tournament_id=?""",
+            (utc_now(), tournament_id),
+        )
+        return True
+
     async def publish_or_refresh(
         self, tournament_id: int, channel: discord.TextChannel
     ) -> tuple[discord.Message, bool]:
+        if (
+            channel.id == AUTO_LIVE_CHANNEL_ID
+            and not await self._has_live_matches(tournament_id)
+        ):
+            await self._clear_public_live_board(tournament_id)
+            raise RuntimeError(
+                "No live matches are active, so the Live Match Center was not posted."
+            )
         await self._archive_previous_live_boards(tournament_id, channel)
         row = await self.bot.db.fetchone(
             "SELECT * FROM live_match_centers WHERE tournament_id=?",
@@ -487,6 +539,12 @@ class LiveCenterCog(commands.Cog):
         row = await self.bot.db.fetchone("SELECT * FROM live_match_centers WHERE tournament_id=?", (tournament_id,))
         if not row or not row["channel_id"] or not row["message_id"]:
             return
+        if (
+            int(row["channel_id"]) == AUTO_LIVE_CHANNEL_ID
+            and not await self._has_live_matches(tournament_id)
+        ):
+            await self._clear_public_live_board(tournament_id)
+            return
         channel = self.bot.get_channel(row["channel_id"])
         if channel:
             try:
@@ -512,7 +570,11 @@ class LiveCenterCog(commands.Cog):
                 target = configured
         target = target or interaction.channel
         await interaction.response.defer(ephemeral=True)
-        message, created = await self.publish_or_refresh(tournament_id, target)
+        try:
+            message, created = await self.publish_or_refresh(tournament_id, target)
+        except RuntimeError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
         verb = "posted" if created else "refreshed"
         await interaction.followup.send(
             f"Live center {verb}: {message.jump_url}", ephemeral=True
@@ -536,6 +598,9 @@ class LiveCenterCog(commands.Cog):
             )
             return
         try:
+            if not await self._has_live_matches(AUTO_LIVE_EVENT_ID):
+                await self._clear_public_live_board(AUTO_LIVE_EVENT_ID)
+                return
             message, _ = await self.publish_or_refresh(
                 AUTO_LIVE_EVENT_ID, channel
             )

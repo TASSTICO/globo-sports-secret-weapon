@@ -212,10 +212,7 @@ class EventOSCog(commands.Cog):
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        db = self.bot.db.connection
-        assert db
-        await db.execute("BEGIN IMMEDIATE")
-        try:
+        async with self.bot.db.transaction() as db:
             cursor = await db.execute(
                 """INSERT INTO tournaments(
                    guild_id,name,mode,format,max_teams,best_of,status,created_by,created_at)
@@ -242,10 +239,6 @@ class EventOSCog(commands.Cog):
                    VALUES(?,NULL,'draft',?,'Created from approved preset',?)""",
                 (tournament_id, interaction.user.id, utc_now()),
             )
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
         await self.bot.db.audit(
             interaction.guild_id, interaction.user.id, "event_os.create",
             f"tournament={tournament_id};preset={selected.key}",
@@ -351,10 +344,7 @@ class EventOSCog(commands.Cog):
                 ephemeral=True,
             )
             return
-        db = self.bot.db.connection
-        assert db
-        await db.execute("BEGIN IMMEDIATE")
-        try:
+        async with self.bot.db.transaction() as db:
             await db.execute(
                 """UPDATE event_preset_instances
                    SET lifecycle_state=?,updated_at=? WHERE tournament_id=?""",
@@ -374,10 +364,6 @@ class EventOSCog(commands.Cog):
                    VALUES(?,?,?,?,?,?)""",
                 (tournament_id, current, next_state, interaction.user.id, reason[:500], utc_now()),
             )
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
         await self.bot.db.audit(
             interaction.guild_id, interaction.user.id, "event_os.advance",
             f"tournament={tournament_id};{current}->{next_state}",

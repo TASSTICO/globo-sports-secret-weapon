@@ -1774,7 +1774,7 @@ class TwoHourCheckInDMView(discord.ui.View):
         await self.cog.invoke_check_in(interaction, challenge_id)
 
 
-class ChallengeCenterView(discord.ui.View):
+class LegacyChallengeCenterView(discord.ui.View):
     def __init__(self, cog: "Top25Cog"):
         super().__init__(timeout=None)
         self.cog = cog
@@ -1982,6 +1982,62 @@ class ChallengeCenterView(discord.ui.View):
         _: discord.ui.Button,
     ):
         await self.cog.overlap_button_action(interaction)
+
+
+class ChallengeCenterView(discord.ui.View):
+    """Persistent concierge surface; detailed actions arrive contextually."""
+
+    def __init__(self, cog: "Top25Cog"):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.add_item(
+            discord.ui.Button(
+                label="Official Top 25",
+                emoji="🏆",
+                style=discord.ButtonStyle.link,
+                url=channel_url("rankings_library"),
+                row=1,
+            )
+        )
+        self.add_item(
+            discord.ui.Button(
+                label="Official Rules",
+                emoji="📘",
+                style=discord.ButtonStyle.link,
+                url=channel_url("competition_rules"),
+                row=1,
+            )
+        )
+
+    @discord.ui.button(
+        label="Start Challenge",
+        emoji="⚔️",
+        style=discord.ButtonStyle.danger,
+        custom_id="globo:ladder:challenge",
+        row=0,
+    )
+    async def challenge_button(self, interaction: discord.Interaction, _: discord.ui.Button):
+        await self.cog.show_eligible_opponents(interaction)
+
+    @discord.ui.button(
+        label="My Next Step",
+        emoji="📍",
+        style=discord.ButtonStyle.success,
+        custom_id="globo:ladder:next",
+        row=0,
+    )
+    async def next_step_button(self, interaction: discord.Interaction, _: discord.ui.Button):
+        await self.cog.my_next_ladder_step(interaction)
+
+    @discord.ui.button(
+        label="My Live Card",
+        emoji="🪪",
+        style=discord.ButtonStyle.primary,
+        custom_id="globo:ladder:challenge_card",
+        row=0,
+    )
+    async def live_card_button(self, interaction: discord.Interaction, _: discord.ui.Button):
+        await self.cog.show_active_challenge_card(interaction)
 
 
 class LiveChallengeCardActionButton(discord.ui.Button):

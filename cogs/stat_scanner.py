@@ -2076,12 +2076,13 @@ class StatScannerCog(commands.Cog):
                 mention_author=False,
             )
             return
-        if message.author.id not in (
-            challenge["challenger_id"],
-            challenge["defender_id"],
+        if not await self._can_submit_ladder_evidence(
+            message,
+            challenge_id,
+            challenge,
         ):
             await message.reply(
-                "❌ Only the Challenger or Defender captain can submit this evidence. "
+                "❌ Only a challenge captain, accepted starter, or staff member can submit this evidence. "
                 "No tournament stat batch was created.",
                 mention_author=False,
             )
@@ -2110,10 +2111,11 @@ class StatScannerCog(commands.Cog):
                 mention_author=False,
             )
             return
-        if challenge["status"] != "live":
+        evidence_ready_statuses = {"scheduled", "live", "overdue"}
+        if challenge["status"] not in evidence_ready_statuses:
             await message.reply(
-                f"❌ Challenge **#{challenge_id}** is `{challenge['status']}` rather "
-                "than live. Staff must reopen it before new evidence is accepted.\n"
+                f"❌ Challenge **#{challenge_id}** is `{challenge['status']}`. "
+                "Ladder screenshots are accepted after the match time is locked.\n"
                 "No tournament stat batch was created.",
                 mention_author=False,
             )
@@ -2374,6 +2376,58 @@ class StatScannerCog(commands.Cog):
             "📋 Routed to staff review · No tournament stat batch was created.",
             mention_author=False,
         )
+
+    async def _can_submit_ladder_evidence(
+        self,
+        message: discord.Message,
+        challenge_id: int,
+        challenge,
+    ) -> bool:
+        """Allow evidence from captains, accepted starters, or staff operators."""
+        if not isinstance(message.author, discord.Member):
+            return False
+
+        author_id = int(message.author.id)
+        if author_id in (
+            int(challenge["challenger_id"]),
+            int(challenge["defender_id"]),
+        ):
+            return True
+
+        if (
+            message.author.guild_permissions.administrator
+            or message.author.guild_permissions.manage_guild
+        ):
+            return True
+
+        staff_role_id = await self.bot.db.get_setting(
+            message.guild.id,
+            "staff_role_id",
+        )
+        commissioner_role_id = await self.bot.db.get_setting(
+            message.guild.id,
+            "commissioner_role_id",
+        )
+        staff_ids = {
+            int(value)
+            for value in (staff_role_id, commissioner_role_id)
+            if value
+        }
+        if staff_ids and any(role.id in staff_ids for role in message.author.roles):
+            return True
+
+        roster_row = await self.bot.db.fetchone(
+            """SELECT 1
+               FROM ladder_challenge_roster_members
+               WHERE challenge_id=?
+                 AND user_id=?
+                 AND active=1
+                 AND squad_role IN ('captain','starter')
+                 AND response_status='accepted'
+               LIMIT 1""",
+            (challenge_id, author_id),
+        )
+        return bool(roster_row)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:

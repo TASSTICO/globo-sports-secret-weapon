@@ -13,3 +13,8 @@ __pycache__/
 .pytest_cache/
 logs/
 *.log
+*.bak
+*.bak_*
+codex-backups/
+audit-evidence/
+repair-output/

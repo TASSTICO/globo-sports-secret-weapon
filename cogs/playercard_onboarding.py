@@ -535,7 +535,9 @@ class PlayerCardOnboardingCog(commands.Cog):
             "primary_strength": (
                 len(roles.get("primary_strength", [])) == 1
             ),
-            "player_card": published and structured,
+            # Publishing and metadata backfill are separate concerns. Existing
+            # imported cards remain valid while structured details are repaired.
+            "player_card": published,
         }
         # Preserve legitimate legacy cardholders while their structured
         # metadata is safely backfilled. They never lose prior access.

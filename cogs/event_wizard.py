@@ -125,9 +125,7 @@ class EventWizardCog(commands.Cog):
         if not payload or required - payload.keys():
             await interaction.response.send_message("Draft is incomplete; review it first.", ephemeral=True)
             return
-        db = self.bot.db.connection
-        await db.execute("BEGIN IMMEDIATE")
-        try:
+        async with self.bot.db.transaction() as db:
             cursor = await db.execute(
                 """INSERT INTO tournaments(guild_id,name,mode,format,max_teams,best_of,status,created_by,created_at)
                    VALUES(?,?,?,?,?,?,'draft',?,?)""",
@@ -144,10 +142,6 @@ class EventWizardCog(commands.Cog):
             )
             await db.execute("DELETE FROM event_wizard_drafts WHERE guild_id=? AND user_id=?",
                              (interaction.guild_id, interaction.user.id))
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
         await self.bot.db.audit(interaction.guild_id, interaction.user.id, "event_wizard.commit", str(tournament_id))
         await interaction.response.send_message(f"Event created with ID `{tournament_id}`.", ephemeral=True)
 

@@ -143,6 +143,13 @@ class EventCalendarCog(commands.Cog):
     def cog_unload(self) -> None:
         self.calendar_monitor.cancel()
 
+    @staticmethod
+    def _is_calendar_message(message: discord.Message) -> bool:
+        return any(
+            "EVENT CALENDAR" in (embed.title or "").upper()
+            for embed in message.embeds
+        )
+
     async def calendar_embed(self, guild_id: int) -> discord.Embed:
         events = await self.bot.db.fetchall(
             """SELECT t.id,t.name,t.mode,t.format,t.best_of,t.status,
@@ -474,6 +481,18 @@ class EventCalendarCog(commands.Cog):
                 message = await channel.fetch_message(int(saved))
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 message = None
+        if message is None:
+            try:
+                async for candidate in channel.history(limit=50):
+                    if (
+                        self.bot.user
+                        and candidate.author.id == self.bot.user.id
+                        and self._is_calendar_message(candidate)
+                    ):
+                        message = candidate
+                        break
+            except (discord.Forbidden, discord.HTTPException):
+                message = None
         embed = await self.calendar_embed(guild.id)
         view = CalendarNavigationView(self)
         if message:
@@ -484,6 +503,10 @@ class EventCalendarCog(commands.Cog):
                 await message.pin(reason="Official Globo Sports event calendar")
             except (discord.Forbidden, discord.HTTPException):
                 pass
+            await self.bot.db.set_setting(
+                guild.id, "event_calendar_message_id", str(message.id)
+            )
+        if saved != str(message.id):
             await self.bot.db.set_setting(
                 guild.id, "event_calendar_message_id", str(message.id)
             )

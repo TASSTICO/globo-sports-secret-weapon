@@ -42,6 +42,23 @@ class BadgeDefinition:
     def qualifies(self, stats: Mapping[str, int]) -> bool:
         return all(int(stats.get(field, 0) or 0) >= minimum for field, minimum in self.criteria)
 
+    def private_unlock_reason(self) -> str:
+        labels = {
+            "goals": "goals",
+            "assists": "assists",
+            "interceptions": "interceptions",
+            "saves": "saves",
+            "mvps": "MVP awards",
+        }
+        parts = [
+            f"at least {minimum} {labels.get(field, field.replace('_', ' '))}"
+            for field, minimum in self.criteria
+        ]
+        if not parts:
+            return "Unlocked in an approved ladder game."
+        requirement = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + f", and {parts[-1]}"
+        return f"Unlocked for recording {requirement} in one approved ladder game."
+
 
 # Criteria are deliberately kept in server code and staff audit records. Public
 # embeds expose only a badge's name, rarity, art, and flavor text.

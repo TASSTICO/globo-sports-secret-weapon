@@ -731,7 +731,8 @@ class ChallengeBadgeCog(commands.Cog):
                 tier_icon, _ = RARITY_STYLE[badge.rarity]
                 lines.append(
                     f"{tier_icon} {badge.emoji} **{badge.name}** "
-                    f"- **{badge.rarity.upper()}**"
+                    f"- **{badge.rarity.upper()}**\n"
+                    f"{badge.private_unlock_reason()}"
                 )
             embed = discord.Embed(
                 title=(
@@ -747,10 +748,10 @@ class ChallengeBadgeCog(commands.Cog):
                 timestamp=datetime.now(timezone.utc),
             )
             embed.add_field(
-                name="\U0001f512 Discovery Rules",
+                name="\U0001f4cb Private Unlock Receipt",
                 value=(
-                    "Badge requirements stay hidden. Keep competing to "
-                    "discover more rarities."
+                    "You are shown exactly how each earned badge was unlocked. "
+                    "Uncollected badge requirements remain hidden."
                 ),
                 inline=False,
             )

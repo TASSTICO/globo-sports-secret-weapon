@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import asyncio
 import json
+import shutil
 import sqlite3
 import aiosqlite
 
@@ -54,10 +56,23 @@ class Database:
         cursor = await self.connection.execute(sql, params)
         return await cursor.fetchall()
 
+    async def _table_columns(self, table_name: str) -> set[str]:
+        rows = await self.fetchall(f"PRAGMA table_info({table_name})")
+        return {str(row["name"]) for row in rows}
+
+    @asynccontextmanager
     async def transaction(self):
-        """Return the connection for explicit multi-statement transactions."""
+        """Run one serialized multi-statement write transaction."""
         assert self.connection
-        return self.connection
+        async with self._write_lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.connection
+            except Exception:
+                await self.connection.rollback()
+                raise
+            else:
+                await self.connection.commit()
 
     async def _apply_ladder_game_stats_locked(
         self,
@@ -1357,7 +1372,35 @@ class Database:
         row = await asyncio.to_thread(verify)
         if not row or row[0] != "ok":
             raise RuntimeError(f"Backup integrity check failed: {row!r}")
+        await asyncio.to_thread(self._preserve_recovery_points, destination)
         return destination
+
+    @staticmethod
+    def _preserve_recovery_points(verified_backup: Path) -> None:
+        """Keep non-destructive daily and weekly recovery points.
+
+        Existing recovery points are never overwritten. This keeps the normal
+        timestamped audit backup while ensuring at least one stable restore
+        point exists for every UTC day and ISO week in which a backup runs.
+        """
+        now = datetime.now(timezone.utc)
+        iso_year, iso_week, _ = now.isocalendar()
+        recovery_names = (
+            ("daily", now.strftime("%Y-%m-%d")),
+            ("weekly", f"{iso_year}-W{iso_week:02d}"),
+        )
+        for cadence, label in recovery_names:
+            recovery_dir = verified_backup.parent / cadence
+            recovery_dir.mkdir(parents=True, exist_ok=True)
+            destination = recovery_dir / f"globo_{cadence}_{label}.db"
+            if destination.exists():
+                continue
+            temporary = destination.with_suffix(".tmp")
+            try:
+                shutil.copy2(verified_backup, temporary)
+                temporary.replace(destination)
+            except FileExistsError:
+                temporary.unlink(missing_ok=True)
 
     async def create_tables(self) -> None:
         assert self.connection
@@ -1689,6 +1732,7 @@ class Database:
                 await self.connection.execute(sql)
 
         await self._apply_versioned_migrations()
+        await self._ensure_snake_draft_schema_recovery()
 
         await self.connection.execute(
             """
@@ -1703,6 +1747,26 @@ class Database:
             """
         )
         await self.connection.commit()
+
+    async def _ensure_snake_draft_schema_recovery(self) -> None:
+        """Complete idempotent snake-draft columns after migration v56."""
+        assert self.connection
+        columns = await self._table_columns("draft_state")
+        repairs = {
+            "timer_expires_at": "ALTER TABLE draft_state ADD COLUMN timer_expires_at TEXT",
+            "paused": "ALTER TABLE draft_state ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
+            "current_round": "ALTER TABLE draft_state ADD COLUMN current_round INTEGER NOT NULL DEFAULT 1",
+            "extension_used_json": (
+                "ALTER TABLE draft_state ADD COLUMN extension_used_json "
+                "TEXT NOT NULL DEFAULT '{}'"
+            ),
+        }
+        missing = [sql for name, sql in repairs.items() if name not in columns]
+        if not missing:
+            return
+        async with self.transaction() as db:
+            for sql in missing:
+                await db.execute(sql)
 
     async def _apply_versioned_migrations(self) -> None:
         """Apply ordered, idempotent migrations and record each version."""
@@ -1839,6 +1903,16 @@ class Database:
                 54,
                 "private_badge_unlock_delivery",
                 _PRIVATE_BADGE_UNLOCK_DELIVERY_SCHEMA,
+            ),
+            (
+                55,
+                "private_badge_delivery_hardening",
+                "SELECT 1;",
+            ),
+            (
+                56,
+                "snake_draft_league",
+                _SNAKE_DRAFT_LEAGUE_SCHEMA,
             ),
         ]
         for version, name, script in migrations:
@@ -4116,4 +4190,96 @@ ON ladder_challenge_card_archives(archive_channel_id,archive_message_id);
 
 CREATE INDEX IF NOT EXISTS idx_ladder_card_archive_guild
 ON ladder_challenge_card_archives(guild_id,archived_at,challenge_id);
+"""
+
+
+_SNAKE_DRAFT_LEAGUE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS draft_event_settings (
+    tournament_id INTEGER PRIMARY KEY,
+    signup_channel_id INTEGER NOT NULL,
+    signup_message_id INTEGER,
+    draft_channel_id INTEGER NOT NULL,
+    picks_channel_id INTEGER NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'America/New_York',
+    signup_cap INTEGER NOT NULL DEFAULT 0,
+    roster_cap INTEGER NOT NULL DEFAULT 40,
+    reserve_cap INTEGER NOT NULL DEFAULT 0,
+    team_count INTEGER NOT NULL DEFAULT 8,
+    roster_size INTEGER NOT NULL DEFAULT 5,
+    starters_per_team INTEGER NOT NULL DEFAULT 5,
+    substitutes_per_team INTEGER NOT NULL DEFAULT 0,
+    registration_close_at TEXT,
+    team_identity_deadline_at TEXT,
+    draft_start_at TEXT,
+    league_night_one_at TEXT,
+    league_night_two_at TEXT,
+    semifinal_at TEXT,
+    final_at TEXT,
+    board_message_id INTEGER,
+    review_message_id INTEGER,
+    draft_status TEXT NOT NULL DEFAULT 'signup'
+        CHECK(draft_status IN (
+            'signup','captain_review','captains_finalized',
+            'draft_ready','draft_live','draft_complete'
+        )),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS draft_captain_applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tournament_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    display_name TEXT NOT NULL,
+    motivation TEXT NOT NULL DEFAULT '',
+    availability TEXT NOT NULL DEFAULT '',
+    experience TEXT NOT NULL DEFAULT '',
+    reliability TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','approved','waitlist','declined','withdrawn')),
+    reviewed_by INTEGER,
+    review_note TEXT,
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT,
+    UNIQUE(tournament_id,user_id),
+    FOREIGN KEY(tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_draft_captain_applications_status
+ON draft_captain_applications(tournament_id,status,created_at,id);
+
+CREATE TABLE IF NOT EXISTS draft_team_identities (
+    tournament_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    captain_id INTEGER NOT NULL,
+    team_name TEXT NOT NULL,
+    mascot TEXT NOT NULL,
+    logo_url TEXT,
+    team_code TEXT NOT NULL,
+    primary_color TEXT,
+    secondary_color TEXT,
+    submitted_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(tournament_id,team_id),
+    UNIQUE(tournament_id,captain_id),
+    UNIQUE(tournament_id,team_code),
+    FOREIGN KEY(tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE,
+    FOREIGN KEY(team_id) REFERENCES teams(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS draft_notification_receipts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tournament_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'sent' CHECK(status IN ('sent','failed')),
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(tournament_id,user_id,category),
+    FOREIGN KEY(tournament_id) REFERENCES tournaments(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_draft_notification_receipts
+ON draft_notification_receipts(tournament_id,category,status,user_id);
 """

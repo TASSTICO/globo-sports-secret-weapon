@@ -138,6 +138,9 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         value = restored.execute("SELECT setting_value FROM guild_settings WHERE guild_id=7 AND setting_key='example'").fetchone()[0]
         restored.close()
         self.assertEqual(value, "preserved")
+        backup_root = Path(self.temp.name) / "backups"
+        self.assertEqual(len(list((backup_root / "daily").glob("*.db"))), 1)
+        self.assertEqual(len(list((backup_root / "weekly").glob("*.db"))), 1)
         await db.close()
 
     async def test_top25_queries_use_real_placement_ranking_keys(self):
@@ -207,6 +210,15 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             source = path.read_text(encoding="utf-8-sig")
             ast.parse(source, filename=str(path))
             for marker in forbidden:
+                self.assertNotIn(marker, source, str(path))
+
+    async def test_public_runtime_source_has_no_mojibake(self):
+        root = Path(__file__).parents[1]
+        runtime_files = [root / "bot.py", *(root / "cogs").glob("*.py")]
+        broken_fragments = ("\u00c3", "\u00c2", "\u00e2\u20ac", "\u00f0\u0178")
+        for path in runtime_files:
+            source = path.read_text(encoding="utf-8-sig")
+            for marker in broken_fragments:
                 self.assertNotIn(marker, source, str(path))
 
 
