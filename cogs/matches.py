@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from checks import require_match_participant, require_staff
+from checks import require_match_participant, require_staff, serialized
+from competition_integrity import protected_match_count
 
 
 def round_robin(team_ids: list[int]) -> list[list[tuple[int, int]]]:
@@ -28,6 +30,7 @@ class MatchCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._result_lock = asyncio.Lock()
 
     @match.command(name="generate-round-robin", description="Generate the full schedule.")
     async def generate(self, interaction: discord.Interaction, tournament_id: int, replace_existing: bool = False):
@@ -38,6 +41,17 @@ class MatchCog(commands.Cog):
             await interaction.response.send_message("❌ Need at least two teams.", ephemeral=True)
             return
         if replace_existing:
+            protected = await protected_match_count(
+                self.bot.db, tournament_id
+            )
+            if protected:
+                await interaction.response.send_message(
+                    f"🔒 Schedule replacement blocked: **{protected}** match(es) "
+                    "contain official evidence or statistics. Archive or void "
+                    "them through the Commissioner workflow instead.",
+                    ephemeral=True,
+                )
+                return
             await self.bot.db.execute("DELETE FROM matches WHERE tournament_id=?", (tournament_id,))
         event = await self.bot.db.fetchone("SELECT * FROM tournaments WHERE id=?", (tournament_id,))
         rounds = round_robin([row["id"] for row in teams])
@@ -71,7 +85,7 @@ class MatchCog(commands.Cog):
         ) or "No matches."
         await interaction.response.send_message(text[:4000])
 
-    @match.command(name="report", description="Report a series result.")
+    @match.command(name="report", description="Report a Best-of series result.")
     async def report(
         self,
         interaction: discord.Interaction,
@@ -103,7 +117,8 @@ class MatchCog(commands.Cog):
         await self.bot.db.audit(interaction.guild_id, interaction.user.id, "match.report", str(match_id))
         await interaction.response.send_message("✅ Result reported and waiting for approval.", ephemeral=True)
 
-    @match.command(name="approve", description="Approve a reported result.")
+    @match.command(name="approve", description="Staff: approve a reported match result.")
+    @serialized("_result_lock")
     async def approve(self, interaction: discord.Interaction, match_id: int):
         if not await require_staff(interaction):
             return

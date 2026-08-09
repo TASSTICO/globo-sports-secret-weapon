@@ -8,6 +8,13 @@ before-*/
 .deps/
 v*-recovery/
 __pycache__/
+.globo_bot.lock
 *.py[cod]
 .pytest_cache/
 logs/
+*.log
+*.bak
+*.bak_*
+codex-backups/
+audit-evidence/
+repair-output/

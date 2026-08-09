@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,7 +14,16 @@ from database import utc_now
 
 
 VALID_MODES = {"1v1": 1, "3v3": 3, "5v5": 5}
-VALID_FORMATS = {"round_robin", "single_elimination", "double_elimination", "draft"}
+VALID_FORMATS = {"round_robin", "single_elimination", "draft"}
+
+
+def discord_time(value: str | None, style: str = "F") -> str:
+    if not value:
+        return "Not scheduled"
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return f"<t:{int(parsed.timestamp())}:{style}>"
 
 
 class EventWizardCog(commands.Cog):
@@ -115,9 +125,7 @@ class EventWizardCog(commands.Cog):
         if not payload or required - payload.keys():
             await interaction.response.send_message("Draft is incomplete; review it first.", ephemeral=True)
             return
-        db = self.bot.db.connection
-        await db.execute("BEGIN IMMEDIATE")
-        try:
+        async with self.bot.db.transaction() as db:
             cursor = await db.execute(
                 """INSERT INTO tournaments(guild_id,name,mode,format,max_teams,best_of,status,created_by,created_at)
                    VALUES(?,?,?,?,?,?,'draft',?,?)""",
@@ -134,10 +142,6 @@ class EventWizardCog(commands.Cog):
             )
             await db.execute("DELETE FROM event_wizard_drafts WHERE guild_id=? AND user_id=?",
                              (interaction.guild_id, interaction.user.id))
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
         await self.bot.db.audit(interaction.guild_id, interaction.user.id, "event_wizard.commit", str(tournament_id))
         await interaction.response.send_message(f"Event created with ID `{tournament_id}`.", ephemeral=True)
 
@@ -151,7 +155,15 @@ class EventWizardCog(commands.Cog):
 
     @tasks.loop(seconds=60)
     async def timing_automation(self):
-        now = datetime.now(timezone.utc).isoformat()
+        try:
+            await self._timing_automation_tick()
+        except Exception:
+            logging.exception(
+                "Event timing automation failed; it will retry on the next cycle."
+            )
+
+    async def _timing_automation_tick(self):
+        now = datetime.now(timezone.utc)
         rows = await self.bot.db.fetchall(
             """SELECT t.id,t.guild_id,t.name,t.status,e.registration_open_at,e.registration_close_at,
                       e.checkin_open_at,e.checkin_close_at,e.start_at
@@ -167,7 +179,12 @@ class EventWizardCog(commands.Cog):
                 ("event_started", row["start_at"], "live", "the tournament has started"),
             ]
             for action, due_at, new_status, text in actions:
-                if not due_at or due_at > now:
+                if not due_at:
+                    continue
+                due = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
+                if due.tzinfo is None:
+                    due = due.replace(tzinfo=timezone.utc)
+                if due.astimezone(timezone.utc) > now:
                     continue
                 existing = await self.bot.db.fetchone(
                     "SELECT 1 FROM automation_state WHERE tournament_id=? AND action=?", (row["id"], action))
@@ -175,31 +192,114 @@ class EventWizardCog(commands.Cog):
                     continue
                 if new_status:
                     await self.bot.db.execute("UPDATE tournaments SET status=? WHERE id=?", (new_status, row["id"]))
-                await self.bot.db.execute(
-                    "INSERT OR IGNORE INTO automation_state(tournament_id,action,executed_at) VALUES(?,?,?)",
-                    (row["id"], action, utc_now()))
                 await self._deliver_announcement(row, action, text)
                 if action.startswith("checkin_"):
                     guild = self.bot.get_guild(row["guild_id"])
                     cog = self.bot.get_cog("CheckinCog")
                     if guild and cog:
                         await cog.refresh_panel(guild, row["id"])
+                        if action == "checkin_opened":
+                            await cog.notify_competitors(
+                                guild,
+                                row["id"],
+                                actor_id=self.bot.user.id if self.bot.user else 0,
+                            )
+                        elif action == "checkin_closed":
+                            replacement = self.bot.get_cog("ReplacementCog")
+                            if replacement:
+                                await replacement.release_unchecked_players(
+                                    guild,
+                                    row["id"],
+                                    actor_id=(
+                                        self.bot.user.id if self.bot.user else 0
+                                    ),
+                                )
+                                await cog.refresh_panel(guild, row["id"])
+                # Completion is recorded only after every required side effect
+                # succeeds. A transient failure can therefore retry next cycle.
+                await self.bot.db.execute(
+                    "INSERT OR IGNORE INTO automation_state(tournament_id,action,executed_at) VALUES(?,?,?)",
+                    (row["id"], action, utc_now()))
         await self._retry_failed_announcements()
 
     async def _deliver_announcement(self, event, action: str, text: str) -> None:
-        setting_key = "checkin_channel_id" if action.startswith("checkin_") else "registration_channel_id"
+        setting_key = (
+            "announcements_channel_id"
+            if action == "checkin_opened"
+            else (
+                "checkin_channel_id"
+                if action.startswith("checkin_")
+                else "registration_channel_id"
+            )
+        )
         channel_text = await self.bot.db.get_setting(event["guild_id"], setting_key)
         channel = self.bot.get_channel(int(channel_text)) if channel_text else None
         attempts = 1
         previous = await self.bot.db.fetchone(
-            "SELECT attempts FROM announcement_deliveries WHERE tournament_id=? AND action=?",
+            """SELECT attempts,status FROM announcement_deliveries
+               WHERE tournament_id=? AND action=?""",
             (event["id"], action))
+        # A retry may be finishing a later side effect after the announcement
+        # was already delivered. Never post the same lifecycle announcement
+        # twice.
+        if previous and previous["status"] == "sent":
+            return
         if previous:
             attempts = previous["attempts"] + 1
-        status, message_id, error = "failed", None, "Configured channel is unavailable"
+        status, message_id, error = "skipped", None, None
+        if channel_text and not channel:
+            status = "failed"
+            error = "Configured channel is unavailable"
         if channel:
             try:
-                message = await channel.send(f"📣 **{event['name']}** — {text}.")
+                if action == "checkin_opened":
+                    timing = await self.bot.db.fetchone(
+                        """SELECT checkin_close_at,start_at
+                           FROM event_settings WHERE tournament_id=?""",
+                        (event["id"],),
+                    )
+                    embed = discord.Embed(
+                        title="✅ TOP 25 TOURNAMENT CHECK-IN IS NOW OPEN",
+                        description=(
+                            "**Check-in is officially open!**\n\n"
+                            "All registered players must use the tournament "
+                            "check-in panel and select:\n\n"
+                            "✅ **Check In** — if you will attend\n"
+                            "❌ **Cannot Attend** — if you cannot participate\n\n"
+                            "If you cannot attend, your roster spot will enter "
+                            "the replacement process."
+                        ),
+                        color=discord.Color.green(),
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                    embed.add_field(
+                        name="⏰ Check-In Closes",
+                        value=discord_time(
+                            timing["checkin_close_at"] if timing else None
+                        ),
+                        inline=True,
+                    )
+                    embed.add_field(
+                        name="🏆 Tournament Begins",
+                        value=discord_time(timing["start_at"] if timing else None),
+                        inline=True,
+                    )
+                    embed.add_field(
+                        name="📋 Player Action Required",
+                        value=(
+                            "Please check in as soon as possible so captains and "
+                            "staff can confirm every roster."
+                        ),
+                        inline=False,
+                    )
+                    embed.set_footer(
+                        text="Globo Sports • Top 25 Placement Tournament"
+                    )
+                    message = await channel.send(embed=embed)
+                else:
+                    message = await channel.send(
+                        f"📣 **{event['name']}** — {text}."
+                    )
                 status, message_id, error = "sent", message.id, None
             except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
                 error = f"{type(exc).__name__}: {exc}"[:500]
@@ -220,7 +320,8 @@ class EventWizardCog(commands.Cog):
             "event_started": "the tournament has started",
         }
         rows = await self.bot.db.fetchall(
-            """SELECT d.*,t.guild_id,t.name FROM announcement_deliveries d
+            """SELECT d.tournament_id AS id,d.action,d.attempts,t.guild_id,t.name
+               FROM announcement_deliveries d
                JOIN tournaments t ON t.id=d.tournament_id
                WHERE d.status='failed' AND d.attempts<5""")
         for row in rows:

@@ -132,7 +132,9 @@ class PlayerCardCog(commands.Cog):
                 value=f"[Open in Discord]({profile['card_message_url']})",
                 inline=False,
             )
-        await interaction.response.send_message(embed=embed)
+        # Lookup previews are temporary; the permanent gallery post and
+        # database link are not changed or deleted.
+        await interaction.response.send_message(embed=embed, delete_after=120)
 
 
 async def setup(bot: commands.Bot) -> None:

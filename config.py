@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 
 
 @dataclass(frozen=True)
@@ -28,13 +30,12 @@ def load_settings() -> Settings:
         raise RuntimeError("DISCORD_TOKEN is missing from .env")
 
     guild_id = int(guild_text) if guild_text else None
+    resolved_database_path = str((BASE_DIR / database_path).resolve()) if not Path(database_path).is_absolute() else database_path
     return Settings(
         token=token,
         guild_id=guild_id,
-        database_path=database_path,
+        database_path=resolved_database_path,
         openai_api_key=openai_api_key,
         openai_vision_model=openai_vision_model,
     )
-
-
 settings = load_settings()

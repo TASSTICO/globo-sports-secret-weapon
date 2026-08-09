@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from checks import require_staff
+from competition_integrity import team_has_official_history
 
 
 class TeamCog(commands.Cog):
@@ -104,14 +105,84 @@ class TeamCog(commands.Cog):
                 created.append(f"✅ {emoji} {name} — ID `{team_id}`")
         await interaction.response.send_message("\n".join(created), ephemeral=True)
 
-    @team.command(name="list", description="Show team IDs and roster counts.")
+    @team.command(name="list", description="Show the complete official team lineups.")
     async def list_teams(self, interaction: discord.Interaction, tournament_id: int) -> None:
-        teams = await self.bot.db.fetchall("SELECT * FROM teams WHERE tournament_id=? ORDER BY id", (tournament_id,))
-        lines = []
+        tournament = await self.bot.db.fetchone(
+            "SELECT name,mode,status FROM tournaments WHERE id=?",
+            (tournament_id,),
+        )
+        teams = await self.bot.db.fetchall(
+            "SELECT * FROM teams WHERE tournament_id=? ORDER BY id",
+            (tournament_id,),
+        )
+        rosters = await self.bot.db.fetchall(
+            """SELECT * FROM roster_members
+               WHERE tournament_id=? ORDER BY team_id,is_sub,id""",
+            (tournament_id,),
+        )
+        roster_by_team: dict[int, list] = {}
+        for player in rosters:
+            roster_by_team.setdefault(player["team_id"], []).append(player)
+
+        embed = discord.Embed(
+            title="🏆┃TEAM LINEUPS — OFFICIAL ROSTERS",
+            description=(
+                f"**{tournament['name']}**\n"
+                f"⚽ {tournament['mode']} • "
+                f"📋 {len(teams)} teams • 👥 {len(rosters)} players\n\n"
+                "⭐ Captain • Position shown from the registered player role"
+                if tournament
+                else "Official tournament team assignments."
+            ),
+            color=discord.Color.gold(),
+        )
         for team in teams:
-            count = await self.bot.db.fetchone("SELECT COUNT(*) AS total FROM roster_members WHERE team_id=?", (team["id"],))
-            lines.append(f"`{team['id']}` — {team['emoji']} **{team['name']}** — {count['total']} players")
-        await interaction.response.send_message("\n".join(lines) or "No teams.", ephemeral=True)
+            team_roster = roster_by_team.get(team["id"], [])
+            captain = next(
+                (
+                    player
+                    for player in team_roster
+                    if player["user_id"] == team["captain_id"]
+                ),
+                None,
+            )
+            captain_name = (
+                captain["display_name"] if captain else "Not assigned"
+            )
+            player_lines = []
+            for player in team_roster:
+                captain_star = (
+                    " ⭐" if player["user_id"] == team["captain_id"] else ""
+                )
+                substitute = " • Substitute" if player["is_sub"] else ""
+                position = (
+                    f" — {player['position']}" if player["position"] else ""
+                )
+                player_lines.append(
+                    f"• **{player['display_name']}**{captain_star}"
+                    f"{position}{substitute}"
+                )
+            embed.add_field(
+                name=(
+                    f"{team['emoji']} {team['name']} "
+                    f"— {len(team_roster)} players"
+                ),
+                value=(
+                    f"**Captain:** {captain_name} ⭐\n\n"
+                    + ("\n".join(player_lines) or "No players assigned.")
+                )[:1024],
+                inline=False,
+            )
+        if not teams:
+            embed.add_field(
+                name="No Teams",
+                value="No teams have been created for this event.",
+                inline=False,
+            )
+        embed.set_footer(
+            text=f"Globo Sports • Event ID {tournament_id} • Live roster data"
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
     @team.command(
@@ -254,6 +325,16 @@ class TeamCog(commands.Cog):
             )
             return
 
+        if await team_has_official_history(
+            self.bot.db, tournament_id, team_id
+        ):
+            await interaction.followup.send(
+                "🔒 This team has official match evidence or statistics and "
+                "cannot be deleted. Keep the historical team and archive it "
+                "through the Commissioner workflow.",
+                ephemeral=True,
+            )
+            return
         roster_count = await self.bot.db.fetchone(
             """
             SELECT COUNT(*) AS total
@@ -379,7 +460,6 @@ class TeamCog(commands.Cog):
         member_3: discord.Member | None = None,
         member_4: discord.Member | None = None,
         member_5: discord.Member | None = None,
-        position: str = "Flexible",
     ) -> None:
         if not await require_staff(interaction):
             return
@@ -400,6 +480,7 @@ class TeamCog(commands.Cog):
             await interaction.response.send_message("❌ Duplicate member selected.", ephemeral=True)
             return
         added, skipped = [], []
+        player_cog = self.bot.get_cog("PlayerCog")
         for member in members:
             existing = await self.bot.db.fetchone(
                 "SELECT * FROM roster_members WHERE tournament_id=? AND user_id=?",
@@ -408,9 +489,22 @@ class TeamCog(commands.Cog):
             if existing:
                 skipped.append(member.mention)
                 continue
+            registered_position = (
+                await player_cog.registered_position(member)
+                if player_cog else None
+            )
+            if not registered_position:
+                skipped.append(f"{member.mention} — choose exactly one Position role")
+                continue
             await self.bot.db.execute(
                 "INSERT INTO roster_members(tournament_id,team_id,user_id,display_name,position,is_sub) VALUES(?,?,?,?,?,0)",
-                (tournament_id, team_id, member.id, member.display_name, position),
+                (
+                    tournament_id,
+                    team_id,
+                    member.id,
+                    member.display_name,
+                    registered_position,
+                ),
             )
             added.append(member.mention)
         msg = []
@@ -433,7 +527,7 @@ class TeamCog(commands.Cog):
         player_3: str,
         player_4: str,
         player_5: str,
-        position: str = "Flexible",
+        position: str,
     ) -> None:
         if not await require_staff(interaction):
             return
@@ -442,6 +536,13 @@ class TeamCog(commands.Cog):
             await interaction.response.send_message("❌ Team not found.", ephemeral=True)
             return
         names = [player_1, player_2, player_3, player_4, player_5]
+        position = position.strip().title()
+        if position not in {"Goalkeeper", "Defender", "Midfielder", "Attacker"}:
+            await interaction.response.send_message(
+                "Position must be Goalkeeper, Defender, Midfielder, or Attacker.",
+                ephemeral=True,
+            )
+            return
         capacity, current, limit = await self._has_capacity(tournament_id, team_id, len(names))
         if not capacity:
             await interaction.response.send_message(
@@ -470,7 +571,7 @@ class TeamCog(commands.Cog):
 
     @team.command(name="add", description="Add one player with mode-aware roster validation.")
     async def add_one(self, interaction: discord.Interaction, tournament_id: int, team_id: int,
-                      member: discord.Member, position: str = "Flexible", substitute: bool = False) -> None:
+                      member: discord.Member, substitute: bool = False) -> None:
         if not await require_staff(interaction):
             return
         team = await self.get_team(tournament_id, team_id)
@@ -487,6 +588,17 @@ class TeamCog(commands.Cog):
             "SELECT id FROM roster_members WHERE tournament_id=? AND user_id=?", (tournament_id, member.id))
         if existing:
             await interaction.response.send_message("That member is already rostered.", ephemeral=True)
+            return
+        player_cog = self.bot.get_cog("PlayerCog")
+        position = (
+            await player_cog.registered_position(member)
+            if player_cog else None
+        )
+        if not position:
+            await interaction.response.send_message(
+                "That player must choose exactly one Position role before being rostered.",
+                ephemeral=True,
+            )
             return
         await self.bot.db.execute(
             "INSERT INTO roster_members(tournament_id,team_id,user_id,display_name,position,is_sub) VALUES(?,?,?,?,?,?)",
@@ -557,15 +669,76 @@ class TeamCog(commands.Cog):
                 ephemeral=True,
             )
             return
+        player_cog = self.bot.get_cog("PlayerCog")
+        resolved_positions = {}
+        for _, _, member in rows:
+            position = (
+                await player_cog.registered_position(member)
+                if player_cog else None
+            )
+            if not position:
+                await interaction.response.send_message(
+                    f"Nothing changed. {member.mention} must choose exactly one Position role.",
+                    ephemeral=True,
+                )
+                return
+            resolved_positions[member.id] = position
         for row, _, member in rows:
             await self.bot.db.execute(
-                "UPDATE roster_members SET user_id=?, display_name=? WHERE id=?",
-                (member.id, member.display_name, row["id"]),
+                "UPDATE roster_members SET user_id=?, display_name=?, position=? WHERE id=?",
+                (member.id, member.display_name, resolved_positions[member.id], row["id"]),
             )
         await interaction.response.send_message(
             "\n".join(f"✅ **{name}** → {member.mention}" for _, name, member in rows),
             ephemeral=True,
         )
+
+    @team.command(name="sync-positions", description="Sync every linked roster player from Discord Position roles.")
+    async def sync_positions(self, interaction: discord.Interaction, tournament_id: int) -> None:
+        if not await require_staff(interaction):
+            return
+        if not interaction.guild:
+            await interaction.response.send_message("This command must be used in the server.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        rows = await self.bot.db.fetchall(
+            "SELECT id,user_id,display_name,position FROM roster_members "
+            "WHERE tournament_id=? AND user_id IS NOT NULL ORDER BY id",
+            (tournament_id,),
+        )
+        player_cog = self.bot.get_cog("PlayerCog")
+        updated = 0
+        unresolved = []
+        for row in rows:
+            member = interaction.guild.get_member(row["user_id"])
+            if member is None:
+                try:
+                    member = await interaction.guild.fetch_member(row["user_id"])
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    unresolved.append(f"{row['display_name']} — member not found")
+                    continue
+            position = await player_cog.registered_position(member) if player_cog else None
+            if not position:
+                unresolved.append(f"{member.display_name} — choose exactly one Position role")
+                continue
+            if row["position"] != position:
+                await self.bot.db.execute(
+                    "UPDATE roster_members SET position=?,display_name=? WHERE id=?",
+                    (position, member.display_name, row["id"]),
+                )
+                updated += 1
+        lines = [
+            f"Checked **{len(rows)}** linked roster players.",
+            f"Updated **{updated}** stored positions.",
+        ]
+        if unresolved:
+            lines.append(
+                "\n**Needs attention:**\n"
+                + "\n".join(f"• {item}" for item in unresolved[:20])
+            )
+        else:
+            lines.append("✅ Every linked player has one of the four registered positions.")
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
 
     @team.command(name="captain", description="Set a team captain.")
     async def captain(self, interaction: discord.Interaction, tournament_id: int, team_id: int, member: discord.Member) -> None:
@@ -607,6 +780,8 @@ class TeamCog(commands.Cog):
 
     @team.command(name="publish", description="Publish all tournament lineups.")
     async def publish(self, interaction: discord.Interaction, tournament_id: int) -> None:
+        if not await require_staff(interaction):
+            return
         teams = await self.bot.db.fetchall("SELECT * FROM teams WHERE tournament_id=? ORDER BY id", (tournament_id,))
         embed = discord.Embed(title="🏆 TEAM LINEUPS", color=discord.Color.blurple())
         for team in teams:

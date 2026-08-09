@@ -21,9 +21,7 @@ VALID_VALUES = {
         "Goalkeeper",
         "Defender",
         "Midfielder",
-        "Forward",
         "Attacker",
-        "Flexible",
     ],
     "playstyle": [
         "Sniper",
@@ -242,6 +240,7 @@ class VisionCog(commands.Cog):
             from openai import OpenAI
             self.client = OpenAI(api_key=settings.openai_api_key)
         self.processing: set[int] = set()
+        self.reaction_cleanup_task: asyncio.Task | None = None
 
     async def cog_load(self) -> None:
         rows = await self.bot.db.fetchall(
@@ -256,6 +255,42 @@ class VisionCog(commands.Cog):
             self.bot.add_view(
                 ReviewView(self, row["id"])
             )
+        self.reaction_cleanup_task = asyncio.create_task(
+            self.cleanup_playercard_reactions()
+        )
+
+    def cog_unload(self) -> None:
+        if self.reaction_cleanup_task:
+            self.reaction_cleanup_task.cancel()
+
+    async def cleanup_playercard_reactions(self) -> None:
+        """Remove only reactions placed by this bot on player-card posts."""
+        await self.bot.wait_until_ready()
+        if not self.bot.user:
+            return
+
+        for guild in self.bot.guilds:
+            channel_id = await self.bot.db.get_setting(
+                guild.id,
+                "playercards_channel_id",
+            )
+            if not channel_id:
+                continue
+
+            channel = guild.get_channel(int(channel_id))
+            if not isinstance(channel, discord.TextChannel):
+                continue
+
+            try:
+                async for message in channel.history(limit=None):
+                    for reaction in message.reactions:
+                        if reaction.me:
+                            try:
+                                await reaction.remove(self.bot.user)
+                            except discord.HTTPException:
+                                pass
+            except (discord.Forbidden, discord.HTTPException):
+                continue
 
     async def role_data(
         self,
@@ -792,11 +827,6 @@ class VisionCog(commands.Cog):
                     message.jump_url,
                 )
 
-                try:
-                    await message.add_reaction("✅")
-                except discord.HTTPException:
-                    pass
-
                 return ScanResult(
                     stored=True,
                     linked=True,
@@ -830,11 +860,6 @@ class VisionCog(commands.Cog):
                 scan_id,
             )
 
-            try:
-                await message.add_reaction("🔎")
-            except discord.HTTPException:
-                pass
-
             return ScanResult(
                 stored=True,
                 pending=True,
@@ -853,11 +878,6 @@ class VisionCog(commands.Cog):
                     f"{type(exc).__name__}: {exc}"
                 ),
             )
-
-            try:
-                await message.add_reaction("⚠️")
-            except discord.HTTPException:
-                pass
 
             return ScanResult(
                 failed=True,

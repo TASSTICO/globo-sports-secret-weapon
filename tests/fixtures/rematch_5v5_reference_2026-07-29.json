@@ -1,0 +1,44 @@
+{
+  "reference": "User-supplied 5v5 Rematch MATCH STATS screenshot, 2026-07-29",
+  "result": {
+    "home_goals": 4,
+    "away_goals": 0
+  },
+  "ignored_columns": [
+    "pass",
+    "score",
+    "jersey_number"
+  ],
+  "teams": {
+    "home": {
+      "totals": {
+        "goals": 4,
+        "assists": 3,
+        "interceptions": 16,
+        "saves": 3
+      },
+      "players": [
+        {"name": "TooSilent", "goals": 1, "assists": 1, "interceptions": 1, "saves": 1, "mvps": 0},
+        {"name": "Da Jimmer", "goals": 1, "assists": 0, "interceptions": 5, "saves": 1, "mvps": 0},
+        {"name": "Tasstico", "goals": 2, "assists": 2, "interceptions": 2, "saves": 0, "mvps": 1},
+        {"name": "fmejiaquito", "goals": 0, "assists": 0, "interceptions": 4, "saves": 0, "mvps": 0},
+        {"name": "O2Glo", "goals": 0, "assists": 0, "interceptions": 4, "saves": 1, "mvps": 0}
+      ]
+    },
+    "away": {
+      "totals": {
+        "goals": 0,
+        "assists": 0,
+        "interceptions": 13,
+        "saves": 3
+      },
+      "players": [
+        {"name": "LFT | Ace", "goals": 0, "assists": 0, "interceptions": 6, "saves": 3, "mvps": 0},
+        {"name": "Nosferatu_Ken_", "goals": 0, "assists": 0, "interceptions": 3, "saves": 0, "mvps": 0},
+        {"name": "trendu-renewal0", "goals": 0, "assists": 0, "interceptions": 1, "saves": 0, "mvps": 0},
+        {"name": "HeyPaladin", "goals": 0, "assists": 0, "interceptions": 1, "saves": 0, "mvps": 0},
+        {"name": "CT09-Hulk", "goals": 0, "assists": 0, "interceptions": 2, "saves": 0, "mvps": 0}
+      ]
+    }
+  }
+}
